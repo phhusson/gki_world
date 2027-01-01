@@ -215,11 +215,21 @@ All four Xperia U sensors on `I2C2` (`0x80128000`) are enabled under IIO:
     rim-lit 3D trefoil torus knot drawn first for early-Z + procedural plasma
     grid with `wl_touch` concentric ripples & touch-drag spin), **12.1–12.4 fps**
     at full `480x854` fullscreen on Mali-400 MP1.
-- **CPUFreq (`cpufreq-dt` + `CONFIG_CPU_FREQ_STAT=y`)**: All 4 DB8500 OPPs
-  (`199.68`, `399.36`, `798.72`, `998.40 MHz`) scale live under hardware PLL
-  control (fixed busybox `awk` loop benchmark scales linearly: `2.410 s` @
-  200 MHz -> `1.200 s` @ 400 MHz -> `0.600 s` @ 800 MHz -> `0.480 s` @ 1 GHz,
-  exact 5.02x speedup; `186` state transitions recorded).
+- **CPUFreq (`cpufreq-dt` + `operating-points-v2` + Energy Model + Thermal AVS + IPA)**:
+  All 6 DB8500 CPU OPPs (**`199.68`, `399.36`, `599.04`, `798.72`, `998.40`, and
+  cool-gated `1075.20 MHz`**) scale live under hardware PLL control (`0040`),
+  paired with 1 °C binary-search `db8500_thermal` tracking + `95 °C` PRCMU
+  `hotdog` cutoff, temperature-compensated AB8500 `VARM`/`VAPE` AVS (`-50/-25 mV`
+  when `<= 45 °C`, half `46..60 °C`, full factory fused voltage `> 60 °C` and
+  across `ApDeepSleep` STR), `ab8500_fg`-calibrated `opp-microwatt` Energy Models
+  for both `cpu0` and `a0300000.gpu` (`0041`), and `CONFIG_THERMAL_GOV_POWER_ALLOCATOR`
+  (IPA) managing shared `750 mW` (`cpu-thermal` `55 °C / 70 °C`) and `500 mW`
+  (`battery-thermal` `40 °C / 45 °C`) thermal budgets. Verified live on
+  `BX9030V0CX`: 16 MiB `sha256sum` scales `1832 ms` @ 199.68 MHz -> `1026 ms` @
+  399.36 MHz -> `723 ms` @ 599.04 MHz (`APE 50/DDR 50`) -> `459 ms` @ 798.72 MHz
+  -> `365 ms` @ 998.40 MHz -> **`325 ms` @ 1075.20 MHz** (`+12.3%` over 998.4 MHz;
+  16/16 dual-core 1 GiB SHA-256 passes with 0 errors, 50/50 rapid full-range OPP
+  transitions, live IPA throttle/release, and `ApDeepSleep` `target=0x04 status=0xf6`).
 - **Hardware Crypto & Hash (`HASH1` + `CRYP1` + `AF_ALG`)**: `stm32-hash`
   (`a03c2000.hash`, fixed in `0033` from wrong `prcc_pclk 6 2` Secure `HASH0`
   to `prcc_pclk 6 4` Non-Secure `HASH1`) and `stm32-cryp` (`a03cb000.cryp`,

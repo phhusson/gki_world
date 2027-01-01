@@ -1,0 +1,1079 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] thermal/mfd: db8500: 1C hotmon tracking, thermal AVS, and extended ARM OPPs
+
+Upgrade DB8500 temperature sensing and temperature-aware OPP scaling:
+
+1. drivers/thermal/db8500_thermal.c:
+   - Replace the hardcoded 5 C bucket ladder (starting at 0..15 C) with
+     binary-search initial/resume acquisition (HOT_PERIOD=0x0400, <=6 IRQs)
+     followed by 1 C tracking with a +/-1 C deadband window ([T-1, T+1])
+     to prevent sensor jitter chatter.
+   - Arm PRCMU hardware thermal shutdown (hotdog=95 C, above Linux's 85 C
+     critical trip) on probe and resume, serialize IRQ/PM paths with a
+     mutex, expose a read-only `status` sysfs attribute, and notify
+     db8500-prcmu via db8500_prcmu_thermal_update() on temperature changes
+     (restoring factory voltage margin before suspend).
+
+2. drivers/mfd/db8500-prcmu.c & include/linux/mfd/db8500-prcmu.h:
+   - Export db8500_prcmu_config_hotdog() and db8500_prcmu_thermal_update().
+   - Expose read-only `avs` and read-write `avs_thermal` sysfs nodes on
+     the PRCMU platform device showing factory TCDM PRCM_AVS_* fuses,
+     live AB8500 VARM/VAPE/VBB selectors, and thermal-AVS band state.
+   - Implement temperature-compensated AVS on AB8500 VARM/VAPE selectors
+     (-50 mV VARM / -25 mV VAPE when <=45 C, half when 46..60 C, full
+     factory fused voltages >60 C and across suspend), re-syncing
+     VARM_SEL1 after PRCMU ARM_100/ARM_MAX transitions because TCDM
+     0x2FC..0x308 is read-only from ARM.
+   - Extend DB8500 ARMSS OPPs with an intermediate 599.04 MHz step
+     (PLLARM=0x0005014e, APE_50/DDR_50) and a cool-gated 1075.20 MHz
+     turbo OPP (PLLARM=0x0001011c, VARM +25 mV capped at 1362.5 mV,
+     hard-clamped off above 55 C and stepped down before PRCMU MB1 or
+     suspend transitions).
+
+--- a/drivers/thermal/db8500_thermal.c
++++ b/drivers/thermal/db8500_thermal.c
+@@ -12,50 +12,32 @@
+ #include <linux/interrupt.h>
+ #include <linux/mfd/db8500-prcmu.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/sysfs.h>
+ #include <linux/thermal.h>
+ 
+-#define PRCMU_DEFAULT_MEASURE_TIME	0xFFF
+-#define PRCMU_DEFAULT_LOW_TEMP		0
+-
+-/**
+- * db8500_thermal_points - the interpolation points that trigger
+- * interrupts
+- */
+-static const unsigned long db8500_thermal_points[] = {
+-	15000,
+-	20000,
+-	25000,
+-	30000,
+-	35000,
+-	40000,
+-	45000,
+-	50000,
+-	55000,
+-	60000,
+-	65000,
+-	70000,
+-	75000,
+-	80000,
+-	/*
+-	 * This is where things start to get really bad for the
+-	 * SoC and the thermal zones should be set up to trigger
+-	 * critical temperature at 85000 mC so we don't get above
+-	 * this point.
+-	 */
+-	85000,
+-	90000,
+-	95000,
+-	100000,
+-};
++#define PRCMU_ACQUIRE_MEASURE_TIME	0x0400
++#define PRCMU_TRACK_MEASURE_TIME	0x0FFF
++#define PRCMU_MIN_TEMP_C		0
++#define PRCMU_MAX_TEMP_C		110
++#define PRCMU_HOTDOG_TEMP_C		95
++#define PRCMU_WINDOW_HALF_C		1
+ 
+ struct db8500_thermal_zone {
+ 	struct thermal_zone_device *tz;
+ 	struct device *dev;
+-	unsigned long interpolated_temp;
+-	unsigned int cur_index;
++	struct mutex lock;
++	int cur_temp_c;
++	int search_lo;
++	int search_hi;
++	int cur_low_c;
++	int cur_high_c;
++	bool acquiring;
++	unsigned long irqs_low;
++	unsigned long irqs_high;
+ };
+ 
+ /* Callback to get current temperature */
+@@ -63,12 +45,7 @@
+ {
+ 	struct db8500_thermal_zone *th = thermal_zone_device_priv(tz);
+ 
+-	/*
+-	 * TODO: There is no PRCMU interface to get temperature data currently,
+-	 * so a pseudo temperature is returned , it works for thermal framework
+-	 * and this will be fixed when the PRCMU interface is available.
+-	 */
+-	*temp = th->interpolated_temp;
++	*temp = READ_ONCE(th->cur_temp_c) * 1000;
+ 
+ 	return 0;
+ }
+@@ -77,48 +54,103 @@
+ 	.get_temp = db8500_thermal_get_temp,
+ };
+ 
+-static void db8500_thermal_update_config(struct db8500_thermal_zone *th,
+-					 unsigned int idx,
+-					 unsigned long next_low,
+-					 unsigned long next_high)
++static void db8500_thermal_arm_locked(struct db8500_thermal_zone *th,
++				      int low_c, int high_c, u16 period)
+ {
++	low_c = clamp(low_c, PRCMU_MIN_TEMP_C, PRCMU_MAX_TEMP_C - 1);
++	high_c = clamp(high_c, low_c + 1, PRCMU_MAX_TEMP_C);
++
+ 	db8500_prcmu_stop_temp_sense();
++	th->cur_low_c = low_c;
++	th->cur_high_c = high_c;
++	db8500_prcmu_config_hotmon((u8)low_c, (u8)high_c);
++	db8500_prcmu_start_temp_sense(period);
++}
+ 
+-	th->cur_index = idx;
+-	th->interpolated_temp = (next_low + next_high)/2;
++static void db8500_thermal_start_acquire_locked(struct db8500_thermal_zone *th)
++{
++	int mid;
+ 
+-	/*
+-	 * The PRCMU accept absolute temperatures in celsius so divide
+-	 * down the millicelsius with 1000
+-	 */
+-	db8500_prcmu_config_hotmon((u8)(next_low / 1000), (u8)(next_high / 1000));
+-	db8500_prcmu_start_temp_sense(PRCMU_DEFAULT_MEASURE_TIME);
++	th->acquiring = true;
++	th->search_lo = PRCMU_MIN_TEMP_C;
++	th->search_hi = PRCMU_MAX_TEMP_C;
++	mid = (th->search_lo + th->search_hi) / 2;
++	WRITE_ONCE(th->cur_temp_c, mid);
++	db8500_thermal_arm_locked(th, mid, mid + 1, PRCMU_ACQUIRE_MEASURE_TIME);
+ }
+ 
+-static irqreturn_t prcmu_low_irq_handler(int irq, void *irq_data)
++static void db8500_thermal_step_locked(struct db8500_thermal_zone *th,
++				       bool high_irq)
+ {
+-	struct db8500_thermal_zone *th = irq_data;
+-	unsigned int idx = th->cur_index;
+-	unsigned long next_low, next_high;
++	int cur, mid;
+ 
+-	if (idx == 0)
+-		/* Meaningless for thermal management, ignoring it */
+-		return IRQ_HANDLED;
+-
+-	if (idx == 1) {
+-		next_high = db8500_thermal_points[0];
+-		next_low = PRCMU_DEFAULT_LOW_TEMP;
++	if (high_irq)
++		th->irqs_high++;
++	else
++		th->irqs_low++;
++
++	if (th->acquiring) {
++		if (high_irq)
++			th->search_lo = th->cur_high_c;
++		else
++			th->search_hi = th->cur_low_c;
++
++		if (th->search_hi - th->search_lo <= 2 * PRCMU_WINDOW_HALF_C) {
++			cur = (th->search_lo + th->search_hi) / 2;
++			th->acquiring = false;
++			WRITE_ONCE(th->cur_temp_c, cur);
++			db8500_thermal_arm_locked(th,
++						  cur - PRCMU_WINDOW_HALF_C,
++						  cur + PRCMU_WINDOW_HALF_C,
++						  PRCMU_TRACK_MEASURE_TIME);
++			dev_dbg(th->dev,
++				"PRCMU thermal converged at %d C [%d, %d]\n",
++				cur, th->cur_low_c, th->cur_high_c);
++		} else {
++			mid = (th->search_lo + th->search_hi) / 2;
++			WRITE_ONCE(th->cur_temp_c, mid);
++			db8500_thermal_arm_locked(th, mid, mid + 1,
++						  PRCMU_ACQUIRE_MEASURE_TIME);
++		}
++		return;
++	}
++
++	cur = READ_ONCE(th->cur_temp_c);
++	if (high_irq) {
++		if (cur >= PRCMU_MAX_TEMP_C)
++			return;
++		cur = min(cur + 1, PRCMU_MAX_TEMP_C);
+ 	} else {
+-		next_high = db8500_thermal_points[idx - 1];
+-		next_low = db8500_thermal_points[idx - 2];
++		if (cur <= PRCMU_MIN_TEMP_C)
++			return;
++		cur = max(cur - 1, PRCMU_MIN_TEMP_C);
+ 	}
+-	idx -= 1;
+ 
+-	db8500_thermal_update_config(th, idx, next_low, next_high);
+-	dev_dbg(th->dev,
+-		"PRCMU set max %ld, min %ld\n", next_high, next_low);
++	WRITE_ONCE(th->cur_temp_c, cur);
++	db8500_thermal_arm_locked(th,
++				  cur - PRCMU_WINDOW_HALF_C,
++				  cur + PRCMU_WINDOW_HALF_C,
++				  PRCMU_TRACK_MEASURE_TIME);
++	dev_dbg(th->dev, "PRCMU temp=%d C window=[%d, %d]\n",
++		cur, th->cur_low_c, th->cur_high_c);
++}
+ 
+-	thermal_zone_device_update(th->tz, THERMAL_EVENT_UNSPECIFIED);
++static irqreturn_t prcmu_low_irq_handler(int irq, void *irq_data)
++{
++	struct db8500_thermal_zone *th = irq_data;
++	bool notify;
++	int temp_c;
++
++	mutex_lock(&th->lock);
++	db8500_thermal_step_locked(th, false);
++	notify = !th->acquiring;
++	temp_c = th->cur_temp_c;
++	mutex_unlock(&th->lock);
++
++	if (notify) {
++		db8500_prcmu_thermal_update(temp_c);
++		thermal_zone_device_update(th->tz, THERMAL_EVENT_UNSPECIFIED);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -126,28 +158,41 @@
+ static irqreturn_t prcmu_high_irq_handler(int irq, void *irq_data)
+ {
+ 	struct db8500_thermal_zone *th = irq_data;
+-	unsigned int idx = th->cur_index;
+-	unsigned long next_low, next_high;
+-	int num_points = ARRAY_SIZE(db8500_thermal_points);
+-
+-	if (idx < num_points - 1) {
+-		next_high = db8500_thermal_points[idx+1];
+-		next_low = db8500_thermal_points[idx];
+-		idx += 1;
+-
+-		db8500_thermal_update_config(th, idx, next_low, next_high);
+-
+-		dev_dbg(th->dev,
+-			"PRCMU set max %ld, min %ld\n", next_high, next_low);
+-	} else if (idx == num_points - 1)
+-		/* So we roof out 1 degree over the max point */
+-		th->interpolated_temp = db8500_thermal_points[idx] + 1;
++	bool notify;
++	int temp_c;
+ 
+-	thermal_zone_device_update(th->tz, THERMAL_EVENT_UNSPECIFIED);
++	mutex_lock(&th->lock);
++	db8500_thermal_step_locked(th, true);
++	notify = !th->acquiring;
++	temp_c = th->cur_temp_c;
++	mutex_unlock(&th->lock);
++
++	if (notify) {
++		db8500_prcmu_thermal_update(temp_c);
++		thermal_zone_device_update(th->tz, THERMAL_EVENT_UNSPECIFIED);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++static ssize_t status_show(struct device *dev,
++			   struct device_attribute *attr, char *buf)
++{
++	struct db8500_thermal_zone *th = dev_get_drvdata(dev);
++	ssize_t ret;
++
++	mutex_lock(&th->lock);
++	ret = sysfs_emit(buf,
++			 "temp_c=%d window=[%d,%d] acquiring=%d irqs_low=%lu irqs_high=%lu hotdog_c=%d\n",
++			 th->cur_temp_c, th->cur_low_c, th->cur_high_c,
++			 th->acquiring ? 1 : 0, th->irqs_low, th->irqs_high,
++			 PRCMU_HOTDOG_TEMP_C);
++	mutex_unlock(&th->lock);
++
++	return ret;
++}
++static DEVICE_ATTR_RO(status);
++
+ static int db8500_thermal_probe(struct platform_device *pdev)
+ {
+ 	struct db8500_thermal_zone *th = NULL;
+@@ -159,6 +204,13 @@
+ 		return -ENOMEM;
+ 
+ 	th->dev = dev;
++	mutex_init(&th->lock);
++	th->cur_temp_c = 25;
++
++	platform_set_drvdata(pdev, th);
++
++	/* Arm PRCMU hardware thermal shutdown above Linux's critical trip */
++	db8500_prcmu_config_hotdog(PRCMU_HOTDOG_TEMP_C);
+ 
+ 	low_irq = platform_get_irq_byname(pdev, "IRQ_HOTMON_LOW");
+ 	if (low_irq < 0)
+@@ -190,13 +242,17 @@
+ 		dev_err(dev, "register thermal zone sensor failed\n");
+ 		return PTR_ERR(th->tz);
+ 	}
+-	dev_info(dev, "thermal zone sensor registered\n");
+ 
+-	/* Start measuring at the lowest point */
+-	db8500_thermal_update_config(th, 0, PRCMU_DEFAULT_LOW_TEMP,
+-				     db8500_thermal_points[0]);
++	if (device_create_file(dev, &dev_attr_status))
++		dev_warn(dev, "failed to create status sysfs attr\n");
+ 
+-	platform_set_drvdata(pdev, th);
++	dev_info(dev, "thermal zone sensor registered (1 C tracking, hotdog=%d C)\n",
++		 PRCMU_HOTDOG_TEMP_C);
++
++	/* Binary-search initial die temperature */
++	mutex_lock(&th->lock);
++	db8500_thermal_start_acquire_locked(th);
++	mutex_unlock(&th->lock);
+ 
+ 	return 0;
+ }
+@@ -204,7 +260,14 @@
+ static int db8500_thermal_suspend(struct platform_device *pdev,
+ 		pm_message_t state)
+ {
++	struct db8500_thermal_zone *th = platform_get_drvdata(pdev);
++
++	/* Restore full factory AVS margin across suspend/resume */
++	db8500_prcmu_thermal_update(PRCMU_HOTDOG_TEMP_C);
++
++	mutex_lock(&th->lock);
+ 	db8500_prcmu_stop_temp_sense();
++	mutex_unlock(&th->lock);
+ 
+ 	return 0;
+ }
+@@ -213,9 +276,10 @@
+ {
+ 	struct db8500_thermal_zone *th = platform_get_drvdata(pdev);
+ 
+-	/* Resume and start measuring at the lowest point */
+-	db8500_thermal_update_config(th, 0, PRCMU_DEFAULT_LOW_TEMP,
+-				     db8500_thermal_points[0]);
++	mutex_lock(&th->lock);
++	db8500_prcmu_config_hotdog(PRCMU_HOTDOG_TEMP_C);
++	db8500_thermal_start_acquire_locked(th);
++	mutex_unlock(&th->lock);
+ 
+ 	return 0;
+ }
+--- a/drivers/mfd/db8500-prcmu.c
++++ b/drivers/mfd/db8500-prcmu.c
+@@ -801,6 +801,8 @@
+ 		*buf = (tcdm_base + PRCM_ACK_MB0_WAKEUP_0_4500);
+ }
+ 
++static void prcmu_avs_sync_arm_opp_locked(u8 opp);
++
+ /**
+  * db8500_prcmu_set_arm_opp - set the appropriate ARM OPP
+  * @opp: The new ARM operating point to which transition is to be made
+@@ -832,6 +834,8 @@
+ 	if ((mb1_transfer.ack.header != MB1H_ARM_APE_OPP) ||
+ 		(mb1_transfer.ack.arm_opp != opp))
+ 		r = -EIO;
++	else
++		prcmu_avs_sync_arm_opp_locked(opp);
+ 
+ 	mutex_unlock(&mb1_transfer.lock);
+ 
+@@ -1385,9 +1389,487 @@
+ }
+ static DEVICE_ATTR_RW(ddr_opp);
+ 
++#define AB8500_REGU_CTRL2_BANK	0x04
++#define AB8500_VARM_SEL1_REG	0x0B
++#define AB8500_VARM_SEL2_REG	0x0C
++#define AB8500_VARM_SEL3_REG	0x0D
++#define AB8500_VAPE_SEL1_REG	0x0E
++#define AB8500_VAPE_SEL2_REG	0x0F
++#define AB8500_VBB_SEL1_REG	0x11
++#define AB8500_VBB_SEL2_REG	0x12
++
++#define PRCM_AVS_LEN		13
++
++/* Safe hardware minimum floors (12.5 mV steps above 700 mV) */
++#define AVS_FLOOR_VARM_MAX	0x20 /* 1100.0 mV */
++#define AVS_FLOOR_VARM_100	0x18 /* 1000.0 mV */
++#define AVS_FLOOR_VARM_600	0x14 /*  950.0 mV */
++#define AVS_FLOOR_VARM_50	0x10 /*  900.0 mV */
++#define AVS_FLOOR_VAPE_100	0x18 /* 1000.0 mV */
++#define AVS_FLOOR_VAPE_50	0x10 /*  900.0 mV */
++#define AVS_MAX_VARM_TURBO	0x35 /* 1362.5 mV (AB8500 VARM max spec) */
++
++/* Custom PLLARM values (38.4 MHz root clock, SELDIV2=0 — no live mux switch) */
++#define PLLARM_VAL_599M		0x0005014e /* SELDIV2=0, R=5, N=1, D=78  -> 599.04 MHz */
++#define PLLARM_VAL_798M		0x00050168 /* SELDIV2=0, R=5, N=1, D=104 -> 798.72 MHz */
++#define PLLARM_VAL_998M		0x0001011a /* SELDIV2=0, R=1, N=1, D=26  -> 998.40 MHz */
++#define PLLARM_VAL_1075M	0x0001011c /* SELDIV2=0, R=1, N=1, D=28  -> 1075.20 MHz */
++
++/* Thermal AVS thresholds (deg C) and default cool undervolt (12.5 mV steps) */
++#define AVS_THERMAL_COOL_C	45
++#define AVS_THERMAL_TURBO_C	55
++#define AVS_THERMAL_WARM_C	60
++#define AVS_DEFAULT_VARM_STEPS	4    /* -50.0 mV when cool, -25.0 mV warm */
++#define AVS_DEFAULT_VAPE_STEPS	2    /* -25.0 mV when cool, -12.5 mV warm */
++#define AVS_MAX_UV_STEPS	14   /* cap at -175.0 mV */
++
++enum prcmu_avs_mode {
++	AVS_MODE_AUTO = 0,
++	AVS_MODE_OFF,
++	AVS_MODE_MANUAL,
++};
++
++struct prcmu_avs_thermal_state {
++	bool initialized;
++	u8 factory[PRCM_AVS_LEN];
++	u8 cur_varm_max;
++	u8 cur_varm_100;
++	u8 cur_varm_600;
++	u8 cur_varm_50;
++	u8 cur_vape_100;
++	u8 cur_vape_50;
++	unsigned long cur_custom_rate;
++	bool turbo_enabled;
++	enum prcmu_avs_mode mode;
++	int temp_c;
++	int cool_varm_steps;
++	int cool_vape_steps;
++	int manual_varm_steps;
++	int manual_vape_steps;
++	int active_varm_steps;
++	int active_vape_steps;
++	u64 updates;
++};
++
++static struct prcmu_avs_thermal_state prcmu_avs = {
++	.turbo_enabled = true,
++	.mode = AVS_MODE_AUTO,
++	.temp_c = 70, /* conservative hot default until thermal sensor converges */
++	.cool_varm_steps = AVS_DEFAULT_VARM_STEPS,
++	.cool_vape_steps = AVS_DEFAULT_VAPE_STEPS,
++};
++
++static void prcmu_pllarm_write_and_wait(u32 pll_val)
++{
++	int timeout = 1000;
++
++	writel(pll_val, PRCM_PLLARM_FREQ);
++	udelay(5);
++	while (!(readl(PRCM_PLLARM_LOCKP) & PRCM_PLLARM_LOCKP_PRCM_PLLARM_LOCKP3) &&
++	       --timeout > 0)
++		udelay(1);
++}
++
++static void prcmu_leave_custom_armss_locked(bool restore_vbb_and_varm)
++{
++	u8 sel;
++
++	if (!prcmu_avs.cur_custom_rate)
++		return;
++
++	if (prcmu_avs.cur_custom_rate > 998400000) {
++		/* Step frequency down to stock 998.4 MHz BEFORE lowering VARM */
++		prcmu_pllarm_write_and_wait(PLLARM_VAL_998M);
++		if (restore_vbb_and_varm) {
++			sel = prcmu_avs.cur_varm_max;
++			prcmu_abb_write(AB8500_REGU_CTRL2_BANK,
++					AB8500_VARM_SEL1_REG, &sel, 1);
++		}
++	} else if (prcmu_avs.cur_custom_rate == 599040000) {
++		/* Raise VARM_SEL1 back to 798.72 MHz BEFORE restoring stock PLL */
++		sel = prcmu_avs.cur_varm_100;
++		prcmu_abb_write(AB8500_REGU_CTRL2_BANK,
++				AB8500_VARM_SEL1_REG, &sel, 1);
++		udelay(50);
++		prcmu_pllarm_write_and_wait(PLLARM_VAL_798M);
++	}
++	prcmu_avs.cur_custom_rate = 0;
++}
++
++static u8 prcmu_avs_apply_offset(u8 factory_byte, int uv_steps, u8 floor)
++{
++	int sel = factory_byte & PRCM_AVS_VOLTAGE_MASK;
++
++	sel -= uv_steps;
++	if (sel < (int)floor)
++		sel = floor;
++	if (sel > PRCM_AVS_VOLTAGE_MASK)
++		sel = PRCM_AVS_VOLTAGE_MASK;
++
++	return (u8)sel;
++}
++
++static void prcmu_avs_sync_arm_opp_locked(u8 opp)
++{
++	u8 sel;
++
++	if (!prcmu_avs.initialized || prcmu_avs.active_varm_steps <= 0)
++		return;
++
++	if (opp == ARM_MAX_OPP)
++		sel = prcmu_avs.cur_varm_max;
++	else if (opp == ARM_100_OPP)
++		sel = prcmu_avs.cur_varm_100;
++	else
++		return;
++
++	prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VARM_SEL1_REG, &sel, 1);
++}
++
++static void prcmu_avs_compute_steps(int *varm_steps, int *vape_steps)
++{
++	if (prcmu_avs.mode == AVS_MODE_OFF) {
++		*varm_steps = 0;
++		*vape_steps = 0;
++	} else if (prcmu_avs.mode == AVS_MODE_MANUAL) {
++		*varm_steps = clamp(prcmu_avs.manual_varm_steps, 0, AVS_MAX_UV_STEPS);
++		*vape_steps = clamp(prcmu_avs.manual_vape_steps, 0, AVS_MAX_UV_STEPS);
++	} else if (prcmu_avs.temp_c <= AVS_THERMAL_COOL_C) {
++		*varm_steps = clamp(prcmu_avs.cool_varm_steps, 0, AVS_MAX_UV_STEPS);
++		*vape_steps = clamp(prcmu_avs.cool_vape_steps, 0, AVS_MAX_UV_STEPS);
++	} else if (prcmu_avs.temp_c <= AVS_THERMAL_WARM_C) {
++		*varm_steps = clamp(prcmu_avs.cool_varm_steps, 0, AVS_MAX_UV_STEPS) / 2;
++		*vape_steps = clamp(prcmu_avs.cool_vape_steps, 0, AVS_MAX_UV_STEPS) / 2;
++	} else {
++		*varm_steps = 0;
++		*vape_steps = 0;
++	}
++}
++
++static void prcmu_avs_apply_locked(void)
++{
++	int varm_steps, vape_steps;
++	bool raising;
++	u8 sel, arm_opp;
++
++	if (!prcmu_avs.initialized)
++		return;
++
++	prcmu_avs_compute_steps(&varm_steps, &vape_steps);
++	if (varm_steps == prcmu_avs.active_varm_steps &&
++	    vape_steps == prcmu_avs.active_vape_steps)
++		return;
++
++	raising = (varm_steps < prcmu_avs.active_varm_steps) ||
++		  (vape_steps < prcmu_avs.active_vape_steps);
++
++	prcmu_avs.cur_varm_max = prcmu_avs_apply_offset(prcmu_avs.factory[4],
++							varm_steps,
++							AVS_FLOOR_VARM_MAX);
++	prcmu_avs.cur_varm_100 = prcmu_avs_apply_offset(prcmu_avs.factory[5],
++							varm_steps,
++							AVS_FLOOR_VARM_100);
++	prcmu_avs.cur_varm_600 = min(prcmu_avs.cur_varm_100,
++				     prcmu_avs_apply_offset(
++					     (prcmu_avs.factory[6] & PRCM_AVS_VOLTAGE_MASK) + 6,
++					     varm_steps, AVS_FLOOR_VARM_600));
++	prcmu_avs.cur_varm_50  = prcmu_avs_apply_offset(prcmu_avs.factory[6],
++							varm_steps,
++							AVS_FLOOR_VARM_50);
++	prcmu_avs.cur_vape_100 = prcmu_avs_apply_offset(prcmu_avs.factory[8],
++							vape_steps,
++							AVS_FLOOR_VAPE_100);
++	prcmu_avs.cur_vape_50  = prcmu_avs_apply_offset(prcmu_avs.factory[9],
++							vape_steps,
++							AVS_FLOOR_VAPE_50);
++
++	/*
++	 * TCDM PRCM_AVS_* (0x2FC..0x308) is read-only from ARM on DB8500;
++	 * apply directly to AB8500 SMPS voltage selectors. PRCMU XP70 reloads
++	 * VARM_SEL1 on ARM_100/ARM_MAX transitions, so db8500_prcmu_set_arm_opp()
++	 * re-syncs VARM_SEL1 immediately after PRCMU acks the OPP change.
++	 */
++	arm_opp = db8500_prcmu_get_arm_opp();
++	if (prcmu_avs.cur_custom_rate > 998400000) {
++		/* Keep turbo VARM_SEL1 untouched unless stepping down */
++	} else if (prcmu_avs.cur_custom_rate == 599040000) {
++		sel = prcmu_avs.cur_varm_600;
++		prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VARM_SEL1_REG,
++				&sel, 1);
++	} else if (arm_opp == ARM_MAX_OPP) {
++		sel = prcmu_avs.cur_varm_max;
++		prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VARM_SEL1_REG,
++				&sel, 1);
++	} else if (arm_opp == ARM_100_OPP) {
++		sel = prcmu_avs.cur_varm_100;
++		prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VARM_SEL1_REG,
++				&sel, 1);
++	}
++	sel = prcmu_avs.cur_varm_50;
++	prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VARM_SEL2_REG, &sel, 1);
++	sel = prcmu_avs.cur_vape_100;
++	prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VAPE_SEL1_REG, &sel, 1);
++	sel = prcmu_avs.cur_vape_50;
++	prcmu_abb_write(AB8500_REGU_CTRL2_BANK, AB8500_VAPE_SEL2_REG, &sel, 1);
++
++	if (raising)
++		udelay(50);
++
++	prcmu_avs.active_varm_steps = varm_steps;
++	prcmu_avs.active_vape_steps = vape_steps;
++	prcmu_avs.updates++;
++}
++
++static void prcmu_avs_init(void)
++{
++	int i;
++
++	mutex_lock(&mb1_transfer.lock);
++	for (i = 0; i < PRCM_AVS_LEN; i++)
++		prcmu_avs.factory[i] = readb(tcdm_base + PRCM_AVS_BASE + i);
++	prcmu_avs.cur_varm_max = prcmu_avs.factory[4] & PRCM_AVS_VOLTAGE_MASK;
++	prcmu_avs.cur_varm_100 = prcmu_avs.factory[5] & PRCM_AVS_VOLTAGE_MASK;
++	prcmu_avs.cur_varm_600 = min(prcmu_avs.cur_varm_100,
++				     prcmu_avs_apply_offset(
++					     (prcmu_avs.factory[6] & PRCM_AVS_VOLTAGE_MASK) + 6,
++					     0, AVS_FLOOR_VARM_600));
++	prcmu_avs.cur_varm_50  = prcmu_avs.factory[6] & PRCM_AVS_VOLTAGE_MASK;
++	prcmu_avs.cur_vape_100 = prcmu_avs.factory[8] & PRCM_AVS_VOLTAGE_MASK;
++	prcmu_avs.cur_vape_50  = prcmu_avs.factory[9] & PRCM_AVS_VOLTAGE_MASK;
++	prcmu_avs.initialized = true;
++	prcmu_avs_apply_locked();
++	mutex_unlock(&mb1_transfer.lock);
++}
++
++void db8500_prcmu_thermal_update(int temp_c)
++{
++	mutex_lock(&mb1_transfer.lock);
++	prcmu_avs.temp_c = temp_c;
++	/* Step out of custom/turbo PLL if die gets warm or entering suspend */
++	if (temp_c > AVS_THERMAL_TURBO_C && prcmu_avs.cur_custom_rate > 998400000)
++		prcmu_leave_custom_armss_locked(true);
++	else if (temp_c >= 90 && prcmu_avs.cur_custom_rate)
++		prcmu_leave_custom_armss_locked(true);
++	prcmu_avs_apply_locked();
++	mutex_unlock(&mb1_transfer.lock);
++}
++EXPORT_SYMBOL_GPL(db8500_prcmu_thermal_update);
++
++static int ab8500_smps_raw_to_uv(u8 raw)
++{
++	return 700000 + (raw & PRCM_AVS_VOLTAGE_MASK) * 12500;
++}
++
++static void ab8500_vbb_decode_mv(u8 raw, int *vbbp_mv, int *vbbn_mv)
++{
++	u8 p = (raw >> 4) & 0x0f;
++	u8 n = raw & 0x0f;
++
++	if (p <= 0x04)
++		*vbbp_mv = (int)p * 100;
++	else if (p <= 0x07)
++		*vbbp_mv = 400;
++	else if (p <= 0x0b)
++		*vbbp_mv = -400;
++	else
++		*vbbp_mv = -400 + ((int)p - 0x0c) * 100;
++
++	if (n <= 0x04)
++		*vbbn_mv = -(int)n * 100;
++	else if (n <= 0x07)
++		*vbbn_mv = -400;
++	else if (n <= 0x0c)
++		*vbbn_mv = ((int)n - 0x08) * 100;
++	else
++		*vbbn_mv = 400;
++}
++
++static ssize_t avs_show(struct device *dev,
++			struct device_attribute *attr, char *buf)
++{
++	static const struct {
++		const char *name;
++		u16 off;
++		bool is_vbb;
++	} avs_entries[] = {
++		{ "vbb_ret",  PRCM_AVS_VBB_RET,      true  },
++		{ "vbb_max",  PRCM_AVS_VBB_MAX_OPP,  true  },
++		{ "vbb_100",  PRCM_AVS_VBB_100_OPP,  true  },
++		{ "vbb_50",   PRCM_AVS_VBB_50_OPP,   true  },
++		{ "varm_max", PRCM_AVS_VARM_MAX_OPP, false },
++		{ "varm_100", PRCM_AVS_VARM_100_OPP, false },
++		{ "varm_50",  PRCM_AVS_VARM_50_OPP,  false },
++		{ "varm_ret", PRCM_AVS_VARM_RET,     false },
++		{ "vape_100", PRCM_AVS_VAPE_100_OPP, false },
++		{ "vape_50",  PRCM_AVS_VAPE_50_OPP,  false },
++		{ "vmod_100", PRCM_AVS_VMOD_100_OPP, false },
++		{ "vmod_50",  PRCM_AVS_VMOD_50_OPP,  false },
++		{ "vsafe",    PRCM_AVS_VSAFE,        false },
++	};
++	static const struct {
++		const char *name;
++		u8 reg;
++		bool is_vbb;
++	} abb_regs[] = {
++		{ "varm_sel1", AB8500_VARM_SEL1_REG, false },
++		{ "varm_sel2", AB8500_VARM_SEL2_REG, false },
++		{ "varm_sel3", AB8500_VARM_SEL3_REG, false },
++		{ "vape_sel1", AB8500_VAPE_SEL1_REG, false },
++		{ "vape_sel2", AB8500_VAPE_SEL2_REG, false },
++		{ "vbb_sel1",  AB8500_VBB_SEL1_REG,  true  },
++		{ "vbb_sel2",  AB8500_VBB_SEL2_REG,  true  },
++	};
++	int len = 0, i;
++
++	len += sysfs_emit_at(buf, len,
++			     "arm_opp=0x%02x has_maxopp=%d armss=%lu pllarm=0x%08x chgclkreq=0x%08x\n",
++			     db8500_prcmu_get_arm_opp(),
++			     prcmu_has_arm_maxopp() ? 1 : 0,
++			     prcmu_clock_rate(PRCMU_ARMSS),
++			     readl(PRCM_PLLARM_FREQ),
++			     readl(PRCM_ARM_CHGCLKREQ));
++
++	for (i = 0; i < ARRAY_SIZE(avs_entries); i++) {
++		u8 v = readb(tcdm_base + avs_entries[i].off);
++
++		if (avs_entries[i].is_vbb) {
++			int vp, vn;
++
++			ab8500_vbb_decode_mv(v, &vp, &vn);
++			len += sysfs_emit_at(buf, len,
++					     "tcdm.%-8s = 0x%02x (vbbp=%+d mV vbbn=%+d mV)\n",
++					     avs_entries[i].name, v, vp, vn);
++		} else {
++			len += sysfs_emit_at(buf, len,
++					     "tcdm.%-8s = 0x%02x (%d uV%s%s)\n",
++					     avs_entries[i].name, v,
++					     ab8500_smps_raw_to_uv(v),
++					     (v & PRCM_AVS_ISMODEENABLE_MASK) ? " EN" : "",
++					     (v & PRCM_AVS_ISSLOWSTARTUP_MASK) ? " SLOW" : "");
++		}
++	}
++
++	for (i = 0; i < ARRAY_SIZE(abb_regs); i++) {
++		u8 v = 0;
++		int r = prcmu_abb_read(AB8500_REGU_CTRL2_BANK,
++				       abb_regs[i].reg, &v, 1);
++		if (r) {
++			len += sysfs_emit_at(buf, len, "abb.%-9s = err(%d)\n",
++					     abb_regs[i].name, r);
++		} else if (abb_regs[i].is_vbb) {
++			int vp, vn;
++
++			ab8500_vbb_decode_mv(v, &vp, &vn);
++			len += sysfs_emit_at(buf, len,
++					     "abb.%-9s = 0x%02x (vbbp=%+d mV vbbn=%+d mV)\n",
++					     abb_regs[i].name, v, vp, vn);
++		} else {
++			len += sysfs_emit_at(buf, len,
++					     "abb.%-9s = 0x%02x (%d uV)\n",
++					     abb_regs[i].name, v,
++					     ab8500_smps_raw_to_uv(v));
++		}
++	}
++
++	return len;
++}
++static DEVICE_ATTR_RO(avs);
++
++static const char *prcmu_avs_band_name(int temp_c)
++{
++	if (temp_c <= AVS_THERMAL_COOL_C)
++		return "cool";
++	if (temp_c <= AVS_THERMAL_WARM_C)
++		return "warm";
++	return "hot";
++}
++
++static ssize_t avs_thermal_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	static const char * const mode_names[] = { "auto", "off", "manual" };
++	int len = 0;
++
++	mutex_lock(&mb1_transfer.lock);
++	len += sysfs_emit_at(buf, len,
++			     "mode: %s (temp=%d C band=%s cool<=%d turbo<=%d warm<=%d turbo_en=%d updates=%llu)\n",
++			     mode_names[prcmu_avs.mode], prcmu_avs.temp_c,
++			     prcmu_avs_band_name(prcmu_avs.temp_c),
++			     AVS_THERMAL_COOL_C, AVS_THERMAL_TURBO_C,
++			     AVS_THERMAL_WARM_C,
++			     prcmu_avs.turbo_enabled ? 1 : 0,
++			     prcmu_avs.updates);
++	len += sysfs_emit_at(buf, len,
++			     "active_uv: varm=-%d uV (%d steps) vape=-%d uV (%d steps)\n",
++			     prcmu_avs.active_varm_steps * 12500,
++			     prcmu_avs.active_varm_steps,
++			     prcmu_avs.active_vape_steps * 12500,
++			     prcmu_avs.active_vape_steps);
++	len += sysfs_emit_at(buf, len,
++			     "cool_target: varm=-%d uV (%d steps) vape=-%d uV (%d steps)\n",
++			     prcmu_avs.cool_varm_steps * 12500,
++			     prcmu_avs.cool_varm_steps,
++			     prcmu_avs.cool_vape_steps * 12500,
++			     prcmu_avs.cool_vape_steps);
++	len += sysfs_emit_at(buf, len,
++			     "factory_uv: varm_max=%d varm_100=%d varm_50=%d vape_100=%d vape_50=%d\n",
++			     ab8500_smps_raw_to_uv(prcmu_avs.factory[4]),
++			     ab8500_smps_raw_to_uv(prcmu_avs.factory[5]),
++			     ab8500_smps_raw_to_uv(prcmu_avs.factory[6]),
++			     ab8500_smps_raw_to_uv(prcmu_avs.factory[8]),
++			     ab8500_smps_raw_to_uv(prcmu_avs.factory[9]));
++	len += sysfs_emit_at(buf, len,
++			     "current_uv: varm_max=%d varm_100=%d varm_50=%d vape_100=%d vape_50=%d\n",
++			     ab8500_smps_raw_to_uv(prcmu_avs.cur_varm_max),
++			     ab8500_smps_raw_to_uv(prcmu_avs.cur_varm_100),
++			     ab8500_smps_raw_to_uv(prcmu_avs.cur_varm_50),
++			     ab8500_smps_raw_to_uv(prcmu_avs.cur_vape_100),
++			     ab8500_smps_raw_to_uv(prcmu_avs.cur_vape_50));
++	mutex_unlock(&mb1_transfer.lock);
++
++	return len;
++}
++
++static ssize_t avs_thermal_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int varm_steps, vape_steps;
++
++	mutex_lock(&mb1_transfer.lock);
++	if (sysfs_streq(buf, "auto")) {
++		prcmu_avs.mode = AVS_MODE_AUTO;
++	} else if (sysfs_streq(buf, "off")) {
++		prcmu_avs.mode = AVS_MODE_OFF;
++	} else if (sscanf(buf, "cool %d %d", &varm_steps, &vape_steps) == 2) {
++		prcmu_avs.cool_varm_steps = clamp(varm_steps, 0, AVS_MAX_UV_STEPS);
++		prcmu_avs.cool_vape_steps = clamp(vape_steps, 0, AVS_MAX_UV_STEPS);
++		prcmu_avs.mode = AVS_MODE_AUTO;
++	} else if (sscanf(buf, "manual %d %d", &varm_steps, &vape_steps) == 2) {
++		prcmu_avs.manual_varm_steps = clamp(varm_steps, 0, AVS_MAX_UV_STEPS);
++		prcmu_avs.manual_vape_steps = clamp(vape_steps, 0, AVS_MAX_UV_STEPS);
++		prcmu_avs.mode = AVS_MODE_MANUAL;
++	} else if (sscanf(buf, "turbo %d", &varm_steps) == 1) {
++		prcmu_avs.turbo_enabled = (varm_steps != 0);
++		if (!prcmu_avs.turbo_enabled &&
++		    prcmu_avs.cur_custom_rate > 998400000)
++			prcmu_leave_custom_armss_locked(true);
++	} else {
++		mutex_unlock(&mb1_transfer.lock);
++		return -EINVAL;
++	}
++	prcmu_avs_apply_locked();
++	mutex_unlock(&mb1_transfer.lock);
++
++	return count;
++}
++static DEVICE_ATTR_RW(avs_thermal);
++
+ static struct attribute *db8500_prcmu_opp_attrs[] = {
+ 	&dev_attr_ape_opp.attr,
+ 	&dev_attr_ddr_opp.attr,
++	&dev_attr_avs.attr,
++	&dev_attr_avs_thermal.attr,
+ 	NULL,
+ };
+ 
+@@ -2109,8 +2591,10 @@
+ static const unsigned long db8500_armss_freqs[] = {
+ 	199680000,
+ 	399360000,
++	599040000,
+ 	798720000,
+-	998400000
++	998400000,
++	1075200000
+ };
+ 
+ /* The DB8520 has slightly higher ARMSS max frequency */
+@@ -2307,7 +2791,7 @@
+ 	if (rate <= 199680000) {
+ 		*ape = 50;
+ 		*ddr = 25;
+-	} else if (rate <= 399360000) {
++	} else if (rate <= 599040000) {
+ 		*ape = 50;
+ 		*ddr = 50;
+ 	} else {
+@@ -2318,32 +2802,50 @@
+ 
+ static int set_armss_rate(unsigned long rate)
+ {
+-	unsigned long freq;
+-	u8 opps[] = { ARM_EXTCLK, ARM_50_OPP, ARM_100_OPP, ARM_MAX_OPP };
+-	const unsigned long *freqs;
+-	int nfreqs;
+-	int i, ret;
++	static const struct {
++		unsigned long freq;
++		u8 base_opp;
++		u32 custom_pll;
++		u8 turbo_varm_add;
++	} db8500_table[] = {
++		{  199680000, ARM_EXTCLK,  0,                0 },
++		{  399360000, ARM_50_OPP,  0,                0 },
++		{  599040000, ARM_100_OPP, PLLARM_VAL_599M,  0 },
++		{  798720000, ARM_100_OPP, 0,                0 },
++		{  998400000, ARM_MAX_OPP, 0,                0 },
++		{ 1075200000, ARM_MAX_OPP, PLLARM_VAL_1075M, 2 },
++	};
++	u8 base_opp = 0;
++	u32 custom_pll = 0;
++	u8 turbo_varm_add = 0;
++	int i, ret = 0;
+ 	s32 cur_ape, cur_ddr, new_ape, new_ddr;
+ 	bool ramp_up;
+ 
+ 	if (fw_info.version.project == PRCMU_FW_PROJECT_U8520) {
+-		freqs = db8520_armss_freqs;
+-		nfreqs = ARRAY_SIZE(db8520_armss_freqs);
+-	} else {
+-		freqs = db8500_armss_freqs;
+-		nfreqs = ARRAY_SIZE(db8500_armss_freqs);
+-	}
++		u8 opps[] = { ARM_EXTCLK, ARM_50_OPP, ARM_100_OPP, ARM_MAX_OPP };
+ 
+-	/* Find the corresponding arm opp from the cpufreq table. */
+-	for (i = 0; i < nfreqs; i++) {
+-		freq = freqs[i];
+-		if (rate == freq)
+-			break;
++		for (i = 0; i < ARRAY_SIZE(db8520_armss_freqs); i++) {
++			if (rate == db8520_armss_freqs[i]) {
++				base_opp = opps[i];
++				break;
++			}
++		}
++		if (i == ARRAY_SIZE(db8520_armss_freqs))
++			return -EINVAL;
++	} else {
++		for (i = 0; i < ARRAY_SIZE(db8500_table); i++) {
++			if (rate == db8500_table[i].freq) {
++				base_opp = db8500_table[i].base_opp;
++				custom_pll = db8500_table[i].custom_pll;
++				turbo_varm_add = db8500_table[i].turbo_varm_add;
++				break;
++			}
++		}
++		if (i == ARRAY_SIZE(db8500_table))
++			return -EINVAL;
+ 	}
+ 
+-	if (rate != freq)
+-		return -EINVAL;
+-
+ 	armss_rate_to_qos(armss_rate(), &cur_ape, &cur_ddr);
+ 	armss_rate_to_qos(rate, &new_ape, &new_ddr);
+ 	ramp_up = (new_ape > cur_ape) || (new_ddr > cur_ddr);
+@@ -2355,17 +2857,56 @@
+ 					     new_ddr);
+ 	}
+ 
+-	/* Set the new arm opp. */
+-	pr_debug("SET ARM OPP 0x%02x\n", opps[i]);
+-	ret = db8500_prcmu_set_arm_opp(opps[i]);
+-	if (ret) {
+-		if (ramp_up) {
+-			prcmu_qos_update_requirement(PRCMU_QOS_DDR_OPP,
+-						     "armss", cur_ddr);
+-			prcmu_qos_update_requirement(PRCMU_QOS_APE_OPP,
+-						     "armss", cur_ape);
++	/*
++	 * Step 1: Leave any active custom PLL cleanly before PRCMU MB1 runs,
++	 * so PRCMU XP70 never lowers VARM while PLLARM is overclocked.
++	 */
++	mutex_lock(&mb1_transfer.lock);
++	if (prcmu_avs.cur_custom_rate && prcmu_avs.cur_custom_rate != rate)
++		prcmu_leave_custom_armss_locked(rate <= 998400000);
++	mutex_unlock(&mb1_transfer.lock);
++
++	/* Step 2: Switch PRCMU base OPP if needed. */
++	if (db8500_prcmu_get_arm_opp() != base_opp) {
++		pr_debug("SET ARM OPP 0x%02x\n", base_opp);
++		ret = db8500_prcmu_set_arm_opp(base_opp);
++		if (ret) {
++			if (ramp_up) {
++				prcmu_qos_update_requirement(PRCMU_QOS_DDR_OPP,
++							     "armss", cur_ddr);
++				prcmu_qos_update_requirement(PRCMU_QOS_APE_OPP,
++							     "armss", cur_ape);
++			}
++			return ret;
++		}
++	}
++
++	/* Step 3: Enter custom PLL (599.04 MHz or cool-gated turbo >998.4 MHz). */
++	if (custom_pll) {
++		mutex_lock(&mb1_transfer.lock);
++		if (rate == 599040000) {
++			u8 sel = prcmu_avs.cur_varm_600;
++
++			prcmu_pllarm_write_and_wait(custom_pll);
++			prcmu_abb_write(AB8500_REGU_CTRL2_BANK,
++					AB8500_VARM_SEL1_REG, &sel, 1);
++			prcmu_avs.cur_custom_rate = rate;
++		} else if (rate > 998400000) {
++			/* Hard thermal safety guard: block turbo when disabled or > 55 C */
++			if (prcmu_avs.turbo_enabled &&
++			    prcmu_avs.temp_c <= AVS_THERMAL_TURBO_C) {
++				int varm = (prcmu_avs.factory[4] &
++					    PRCM_AVS_VOLTAGE_MASK) + turbo_varm_add;
++				u8 sel = (u8)min(varm, AVS_MAX_VARM_TURBO);
++
++				prcmu_abb_write(AB8500_REGU_CTRL2_BANK,
++						AB8500_VARM_SEL1_REG, &sel, 1);
++				udelay(50);
++				prcmu_pllarm_write_and_wait(custom_pll);
++				prcmu_avs.cur_custom_rate = rate;
++			}
+ 		}
+-		return ret;
++		mutex_unlock(&mb1_transfer.lock);
+ 	}
+ 
+ 	if (!ramp_up) {
+@@ -2512,6 +3053,7 @@
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(db8500_prcmu_config_hotdog);
+ 
+ int db8500_prcmu_config_hotmon(u8 low, u8 high)
+ {
+@@ -3662,6 +4204,8 @@
+ 		prcmu_qos_add_requirement(PRCMU_QOS_APE_OPP, "armss", arm_ape);
+ 		prcmu_qos_add_requirement(PRCMU_QOS_DDR_OPP, "armss", arm_ddr);
+ 
++		prcmu_avs_init();
++
+ 		if (devm_device_add_group(&pdev->dev,
+ 					  &db8500_prcmu_opp_attr_group))
+ 			dev_warn(&pdev->dev,
+--- a/include/linux/mfd/db8500-prcmu.h
++++ b/include/linux/mfd/db8500-prcmu.h
+@@ -715,6 +715,7 @@
+ int db8500_prcmu_config_hotmon(u8 low, u8 high);
+ int db8500_prcmu_start_temp_sense(u16 cycles32k);
+ int db8500_prcmu_stop_temp_sense(void);
++void db8500_prcmu_thermal_update(int temp_c);
+ int prcmu_abb_read(u8 slave, u8 reg, u8 *value, u8 size);
+ int prcmu_abb_write(u8 slave, u8 reg, u8 *value, u8 size);
+ int prcmu_abb_write_masked(u8 slave, u8 reg, u8 *value,
+@@ -875,6 +876,10 @@
+ 	return 0;
+ }
+ 
++static inline void db8500_prcmu_thermal_update(int temp_c)
++{
++}
++
+ static inline int prcmu_abb_read(u8 slave, u8 reg, u8 *value, u8 size)
+ {
+ 	return -EINVAL;

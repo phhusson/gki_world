@@ -161,3 +161,14 @@ sources:
       preserving DDR_25 in blanked idle; adds an address-only fast path in
       mcde_plane_atomic_update() for unchanged plane geometry/format flips;
       and unmasks/rate-limit logs MCDE_IMSCERR (0xFFFF01FF) underrun/fetch IRQs.
+  - 0040-thermal-mfd-db8500-1c-hotmon-avs-and-extended-arm-opps.patch
+      Upgrades db8500_thermal to binary-search initial/resume acquisition +
+      1 C tracking (+/-1 C window) + PRCMU hardware hotdog (95 C) + status
+      sysfs; adds PRCMU avs/avs_thermal sysfs and temperature-compensated
+      AB8500 VARM/VAPE AVS (-50/-25 mV <=45 C, half 46..60 C, factory >60 C
+      and across suspend); adds 599.04 MHz intermediate CPU OPP (APE_50/DDR_50)
+      and cool-gated 1075.20 MHz turbo OPP (hard-clamped <=55 C).
+  - 0041-drm-lima-devfreq-register-energy-model-cooling.patch
+      Switches lima_devfreq from of_devfreq_cooling_register() to
+      devfreq_cooling_em_register() so Mali-400 registers its opp-microwatt
+      Energy Model and participates as an IPA power_allocator actor.

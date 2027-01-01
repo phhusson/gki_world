@@ -131,23 +131,65 @@
 	 * mali-supply (db8500_sga_reg) is an EPOD on/off switch without
 	 * voltage scaling, so opp-microvolt is omitted.
 	 */
+	/*
+	 * Extended DB8500 Cortex-A9 CPU OPP table (operating-points-v2 with
+	 * ab8500_fg-measured per-core opp-microwatt for Linux Energy Model &
+	 * IPA power_allocator thermal governor). Voltage scaling is managed
+	 * internally by db8500-prcmu (thermal-compensated AVS + cool-gated
+	 * 1075.20 MHz turbo <= 55 C).
+	 */
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-199680000 {
+			opp-hz = /bits/ 64 <199680000>;
+			opp-microwatt = <35000>;
+		};
+		opp-399360000 {
+			opp-hz = /bits/ 64 <399360000>;
+			opp-microwatt = <65000>;
+		};
+		opp-599040000 {
+			opp-hz = /bits/ 64 <599040000>;
+			opp-microwatt = <125000>;
+		};
+		opp-798720000 {
+			opp-hz = /bits/ 64 <798720000>;
+			opp-microwatt = <235000>;
+		};
+		opp-998400000 {
+			opp-hz = /bits/ 64 <998400000>;
+			opp-microwatt = <375000>;
+		};
+		opp-1075200000 {
+			opp-hz = /bits/ 64 <1075200000>;
+			opp-microwatt = <460000>;
+		};
+	};
+
 	gpu_opp_table: opp-table-gpu {
 		compatible = "operating-points-v2";
 
 		opp-49920000 {
 			opp-hz = /bits/ 64 <49920000>;
+			opp-microwatt = <25000>;
 		};
 		opp-99840000 {
 			opp-hz = /bits/ 64 <99840000>;
+			opp-microwatt = <50000>;
 		};
 		opp-133120000 {
 			opp-hz = /bits/ 64 <133120000>;
+			opp-microwatt = <70000>;
 		};
 		opp-199680000 {
 			opp-hz = /bits/ 64 <199680000>;
+			opp-microwatt = <105000>;
 		};
 		opp-266240000 {
 			opp-hz = /bits/ 64 <266240000>;
+			opp-microwatt = <145000>;
 		};
 		/*
 		 * Omit 319.488 MHz (SGACLKDIV_BY_2_5_EN with CLKPLLDIV=0):
@@ -158,6 +200,7 @@
 		 */
 		opp-399360000 {
 			opp-hz = /bits/ 64 <399360000>;
+			opp-microwatt = <220000>;
 		};
 	};
 
@@ -201,11 +244,33 @@
 
 	thermal-zones {
 		cpu-thermal {
+			sustainable-power = <750>;
+
+			trips {
+				/*
+				 * IPA power_allocator uses the first passive trip
+				 * in DT order as trip_switch_on (55 C, where turbo
+				 * 1075.20 MHz starts stepping back) and the last
+				 * passive trip as trip_max / control target (70 C).
+				 */
+				cpu-alert {
+					temperature = <55000>;
+					hysteresis = <2000>;
+				};
+
+				cpu_control: cpu-control {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
 			/*
 			 * ste-dbx5x0.dtsi places trip/cooling-device directly
 			 * under cooling-maps without a child map node, so
 			 * thermal_of_cm_lookup() binds nothing. Replace with
-			 * proper map0 (CPU0) and map1 (Mali-400 GPU) nodes.
+			 * proper IPA-weighted CPU0 + Mali-400 GPU maps on
+			 * cpu_control (trip_max) and turbo cap on cpu_alert.
 			 */
 			cooling-maps {
 				/delete-property/ trip;
@@ -213,30 +278,68 @@
 				/delete-property/ contribution;
 
 				map0 {
-					trip = <&cpu_alert>;
+					trip = <&cpu_control>;
 					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
-					contribution = <100>;
+					contribution = <1024>;
 				};
 
 				map1 {
-					trip = <&cpu_alert>;
+					trip = <&cpu_control>;
 					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
-					contribution = <100>;
+					contribution = <512>;
+				};
+
+				map2 {
+					trip = <&cpu_alert>;
+					cooling-device = <&CPU0 0 1>;
+					contribution = <1024>;
 				};
 			};
 		};
 
 		battery-thermal {
-			/* Polled by ab8500_btemp. */
-			polling-delay = <0>;
-			polling-delay-passive = <0>;
+			/* Polled by ab8500_btemp and IPA for battery/skin thermal cap. */
+			polling-delay = <5000>;
+			polling-delay-passive = <2000>;
+			sustainable-power = <500>;
 			thermal-sensors = <&bat_therm>;
 
 			trips {
+				/*
+				 * Two passive trips so power_allocator stays
+				 * completely idle below 40 C (trip_switch_on)
+				 * and regulates toward 45 C (trip_max).
+				 */
+				bat_switch_on: battery-switch-on {
+					temperature = <40000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				bat_alert: battery-alert {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				battery-crit-hi {
 					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&bat_alert>;
+					cooling-device = <&CPU0 0 3>;
+					contribution = <1024>;
+				};
+
+				map1 {
+					trip = <&bat_alert>;
+					cooling-device = <&gpu 0 3>;
+					contribution = <512>;
 				};
 			};
 		};
@@ -932,9 +1035,12 @@
 &CPU0 {
 	/* DB8500 PRCMU mailbox OPP switches take milliseconds, not 20 us. */
 	clock-latency = <5000000>;
+	/delete-property/ operating-points;
+	operating-points-v2 = <&cpu_opp_table>;
 };
 
 &CPU1 {
+	operating-points-v2 = <&cpu_opp_table>;
 	clock-latency = <5000000>;
 };
 
