@@ -188,3 +188,23 @@ Pass 8 (ADSP stop test + WiFi/NVMe/UDC unbind test):
      - cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0
      - Note: PCIe root complex runtime PM / L1ss + link power-down (and/or testing
        without pcie4/pcie6a) is the remaining blocker for cx collapse / cxsd / aosd / ddr.
+
+Pass 9 (temporary DTB test with pcie4/pcie6a disabled + UDC unbound, 22s blanked):
+  Note: board.dts restored to &pcie6a { status = "okay"; } after test.
+  Findings:
+    - pcie-qcom.c has NO runtime PM callbacks (NOIRQ_SYSTEM_SLEEP_PM_OPS only)
+      and holds pm_runtime_get_sync() permanently from probe().
+    - With pcie4/pcie4_phy/pcie6a/pcie6a_phy disabled + UDC unbound + fb0/blank=4:
+      gcc_pcie_4_gdsc: on, perf 0 (was 256)
+      gcc_pcie_6a_gdsc: on, perf 0 (was 256)
+      gcc_usb30_sec_gdsc: on, perf 0 (was 256)
+      gcc_usb30_mp_gdsc: on, perf 0
+      cx: on, perf 0 (every perf vote on the SoC reached 0!)
+      mxc/mx_ao/mx/mmcx_ao/mmcx/cx_ao: all off-0
+      apss: Count 98, Accumulated Duration 123098078 (~6.41s)
+      cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0
+      power_now: -3628000 uW (endpoints left uninitialized by Linux / no L1.2 ASPM;
+        compare to -3309000 uW in Pass 8 with L1.2 ASPM active before unbind).
+    - Next lever for cxsd/aosd/ddr: gcc_pcie_* / gcc_ufs_* / gcc_usb* GDSCs left
+      on at boot and/or a98000.serial + 100000.clock-controller (unsupported RPM),
+      and DDR/AOSS firmware state (qcom_aoss prevent_* / RPMh active-only votes).
