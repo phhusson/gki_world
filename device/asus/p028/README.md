@@ -5,7 +5,7 @@ Mainline Linux `6.18.67` bringup on the Asus ZenPad 10 (`p028` / Z301M, MediaTek
 ## Verified Subsystems
 
 - **Core / Boot / Storage**: 2ndstage U-Boot in `boot` partition (TOPRGU watchdog recovery), 4/4 CPUs online via PSCI + SPM MTCMOS (`0001`, `0018`), eMMC (`11230000.mmc`), SD card (`11240000.mmc`), MT6323 PMIC via PWRAP (regulators + RTC), USB & TCP ADB (`gkiw-adbd`).
-- **Display & GPU**: `1280×800` MIPI-DSI panel ([panel-asus-p028.c](linux/panel-asus-p028.c)) via `mediatek-drm` (`mmsys`, `ovl0`, `rdma0`, `dsi0`, `mipi-tx`, `disp-pwm` backlight), Panfrost Mali-T720 MP2 (`13040000.gpu`, KMS `vkcube` verified on Debian on `userdata`).
+- **Display & GPU**: `1280×800` MIPI-DSI panel ([panel-asus-p028.c](linux/panel-asus-p028.c)) via `mediatek-drm` (`mmsys`, `ovl0`, `rdma0`, `dsi0`, `mipi-tx`, `disp-pwm` backlight) with LCM ID GPIO detection (`GPIO 89/87`): KD OTM1287A units re-init from hardware reset (`GPIO 83/84`) with tuned `0xC181=0x88`/`0xC081=0xa0` for a clean `87.0 MHz` (`522 Mbps/lane`, `VFP=244`, `59.83 Hz`, `2.79 ms` / `16.7%` VBLANK) `SPM-SODI`-friendly mode (fallback `73.944 MHz` for NT35521S units); Panfrost Mali-T720 MP2 (`13040000.gpu`, KMS `vkcube` verified on Debian on `userdata`).
 - **Input**: `edt-ft5x06` capacitive touchscreen (`i2c0 @ 0x38`, sleeps via `drm_panel_follower` on display blank, `0023`), MT6323 power key (`mt6397-keys`), MT8163 matrix keypad Volume Up / Volume Down ([mt8163-kpd.c](../../soc/mediatek/mt8163/input/mt8163-kpd.c)).
 - **Wi-Fi & Bluetooth (MT8163 CONSYS)**:
   - CONSYS WMT/BTIF/EMI bringup ([mt8163-consys.c](../../soc/mediatek/mt8163/consys/mt8163-consys.c)) with IRQ-driven BTIF RX, BlueZ MGMT, and BT 4.0 LE Read Local Supported Commands quirk (`hci0` classic + BLE scan/connect verified).
