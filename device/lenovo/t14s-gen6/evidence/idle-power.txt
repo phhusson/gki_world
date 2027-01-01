@@ -574,5 +574,20 @@ Pass 24 (live PCIe PLIM 0x2c70/0x2c74 test + drv-1/drv-2 check):
      - drv-2 (0x1752000c DRV_PRNT_CHLD_CONFIG): readable -> 0x800c8104.
      - drv-1 (0x1751000c): Bus error (XPU/TZ-protected, same as drv-0).
 
+Pass 25 (real s2idle on zero-PCIe zero-USB-MP zero-TCSR boot):
+  Ran echo freeze > /sys/power/state on boot-linux-nopcie-nousbmp.itb with:
+    - ZERO PCIe, ZERO USB-MP, ZERO USB-SEC (sec=suspended), ZERO tcsr_* clocks
+    - Display blanked, adsp stopped, cdsp asleep (+56.31s)
+    - QMP: aoss_slp=disable, qdss=0, starc=allow(1), perfmode=off, fixed=0 (all ret=0)
+    - EC Modern Standby: 0xE0=0x02 entered/exited cleanly (s2idle_ret=0)
+  Results (56.33s asleep, up=22.58 -> 78.91):
+    - power-domain-system S0: 531 -> 532 (1 continuous entry for entire s2idle)
+    - apss: 72 -> 72 (0 delta!), cxsd=0, aosd=0, ddr=0,
+      ddr_stats 0xd4/0xd3/0x11=0 (0xd0 unchanged).
+  Note: also found PowerSleepTargetLib.c / PowerSleepLib.c / PowerSleepCb.c
+  in N42ET99W.Cap @ 0x7a8911..0x7a8d00 (incl. "NSFT for SS3 ... => CL5 wake",
+  "ERR: Pending Intr", "Could not enter sleep. core=%d ret_val=%d").
+
+
 
 
