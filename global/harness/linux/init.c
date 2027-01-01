@@ -1140,37 +1140,6 @@ static void watchdog_daemon(void)
 #define APCS_WDT_BASE	0xb017000
 #define APCS_WDT_EN	0x08
 
-static int apcs_wdt_is_qcom(void)
-{
-	char buf[256];
-	int fd, n, i;
-
-	fd = open("/proc/device-tree/compatible", O_RDONLY);
-	if (fd < 0)
-		return 0;
-	n = read(fd, buf, sizeof(buf));
-	close(fd);
-	if (n < 4)
-		return 0;
-	/*
-	 * MSM8998/APQ8098 (0x17817000) and SDM670/SDM710 (0x17980000) have
-	 * their APSS watchdog elsewhere (owned by the qcom-wdt driver);
-	 * 0xb017000 is not a watchdog there, and accessing it stalls the bus.
-	 */
-	for (i = 0; i + 11 <= n; i++)
-		if (!memcmp(buf + i, "qcom,sdm670", 11) ||
-		    !memcmp(buf + i, "qcom,sdm710", 11))
-			return 0;
-	for (i = 0; i + 12 <= n; i++)
-		if (!memcmp(buf + i, "qcom,msm8998", 12) ||
-		    !memcmp(buf + i, "qcom,apq8098", 12))
-			return 0;
-	for (i = 0; i + 4 <= n; i++)
-		if (!memcmp(buf + i, "qcom", 4))
-			return 1;
-	return 0;
-}
-
 static void apcs_wdt_disarm(void)
 {
 	static int disarm_logged;
@@ -1178,15 +1147,16 @@ static void apcs_wdt_disarm(void)
 	void *base;
 	int fd;
 
-	/* If Linux bound a watchdog driver to 0xb017000, leave it alone so
-	 * we don't disarm the very /dev/watchdog we are feeding. */
-	if (!access("/sys/bus/platform/devices/b017000.watchdog/driver", F_OK))
+	/*
+	 * Only touch the legacy MSM8909/MSM8916/MSM8953 APCS watchdog at
+	 * 0xb017000 when the platform actually declares b017000.watchdog and
+	 * Linux has not bound a driver to it. Probing 0xb017000 blindly on
+	 * other Qualcomm SoCs (e.g. X1E80100, MSM8998, SDM670) or non-QCOM
+	 * SoCs raises an SError / stalls the bus during early init.
+	 */
+	if (access("/sys/bus/platform/devices/b017000.watchdog", F_OK))
 		return;
-
-	/* The APCS block only exists on QCOM; poking 0xb017000 via
-	 * /dev/mem on other SoCs (e.g. exynos9820) raises an SError
-	 * and panics PID 1 during early init. */
-	if (!apcs_wdt_is_qcom())
+	if (!access("/sys/bus/platform/devices/b017000.watchdog/driver", F_OK))
 		return;
 
 	fd = open("/dev/mem", O_RDWR | O_SYNC);
