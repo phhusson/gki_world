@@ -14,7 +14,7 @@ AP watchdog in the fastboot path.
 diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 --- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 +++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
-@@ -91,15 +91,20 @@
+@@ -91,22 +91,26 @@
  void gkiw_board_late_init(void)
  {
  	gkiw_fastboot_last = get_timer(0);
@@ -31,7 +31,14 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
  }
  
  /* Called from the fastboot command loop so an active host keeps U-Boot alive. */
- void gkiw_board_fastboot_pet(void)
+ void gkiw_fastboot_activity(void)
+ {
+ 	gkiw_fastboot_last = get_timer(0);
+-	gkiw_ap_wdt_pet();
+ }
+ 
+ /* Called for every fastboot download data chunk received. */
+ void gkiw_fastboot_data_activity(void)
  {
  	gkiw_fastboot_last = get_timer(0);
 -	gkiw_ap_wdt_pet();

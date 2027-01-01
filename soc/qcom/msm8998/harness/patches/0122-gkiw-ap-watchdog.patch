@@ -16,7 +16,7 @@ The Linux qcom-wdt driver can take the same block over once it probes.
 diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 --- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 +++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
-@@ -33,6 +33,67 @@
+@@ -33,6 +33,73 @@
  #define QCOM_RESTART_BOOTLOADER		0x77665500
  #define QCOM_RESTART_RECOVERY		0x77665502
  
@@ -76,7 +76,13 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
 +}
 +
 +/* Called from the fastboot command loop so an active host keeps U-Boot alive. */
-+void gkiw_board_fastboot_pet(void)
++void gkiw_fastboot_activity(void)
++{
++	gkiw_ap_wdt_pet();
++}
++
++/* Called for every fastboot download data chunk received. */
++void gkiw_fastboot_data_activity(void)
 +{
 +	gkiw_ap_wdt_pet();
 +}
@@ -129,27 +135,3 @@ diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
 +
  	return 0;
  }
-diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
---- a/drivers/fastboot/fb_command.c
-+++ b/drivers/fastboot/fb_command.c
-@@ -282,6 +282,11 @@
- {
- }
- 
-+/* Board hook: pet a recovery watchdog while the host is talking to us. */
-+void __weak gkiw_board_fastboot_pet(void)
-+{
-+}
-+
- static bool gkiw_fb_countdown_active;
- static bool gkiw_fb_countdown_timed_out_flag;
- static ulong gkiw_fb_countdown_start_ms;
-@@ -340,6 +345,7 @@
- 	char *cmd_parameter;
- 
- 	gkiw_fastboot_activity();
-+	gkiw_board_fastboot_pet();
- 	if (gkiw_fb_countdown_active && !gkiw_fb_is_passive_probe(cmd_string)) {
- 		printf("gkiw: sdboot: cancelled by fastboot cmd '%s'\n",
- 		       cmd_string);
- 

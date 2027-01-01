@@ -50,9 +50,16 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
  	gkiw_ap_wdt_arm(30);
  	printf("gkiw: AP watchdog armed for 30 s\n");
  }
-@@ -91,9 +98,29 @@
+@@ -91,15 +98,36 @@
  /* Called from the fastboot command loop so an active host keeps U-Boot alive. */
- void gkiw_board_fastboot_pet(void)
+ void gkiw_fastboot_activity(void)
+ {
++	gkiw_fastboot_last = get_timer(0);
+ 	gkiw_ap_wdt_pet();
+ }
+ 
+ /* Called for every fastboot download data chunk received. */
+ void gkiw_fastboot_data_activity(void)
  {
 +	gkiw_fastboot_last = get_timer(0);
  	gkiw_ap_wdt_pet();
@@ -80,27 +87,3 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
  /* How many times the ceiling may be lowered before the tree is wrong. */
  #define GKIW_RESERVED_PASSES	8
  
-diff --git a/drivers/fastboot/fb_usb.c b/drivers/fastboot/fb_usb.c
---- a/drivers/fastboot/fb_usb.c
-+++ b/drivers/fastboot/fb_usb.c
-@@ -31,6 +31,10 @@
- 	return 0;
- }
- 
-+void __weak gkiw_board_fastboot_tick(void)
-+{
-+}
-+
- int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
- {
- 	struct udevice *udc;
-@@ -91,8 +95,9 @@
- 		if (gkiw_fastboot_countdown_expired()) {
- 			puts("\rFastboot countdown expired; continuing.\n");
- 			break;
- 		}
- 		gkiw_fastboot_poll();
-+		gkiw_board_fastboot_tick();
- 		fastboot_usb_poll_timeout();
- 		schedule();
- 		dm_usb_gadget_handle_interrupts(udc);

@@ -16,7 +16,16 @@ the host-side recovery daemon can bring the phone back automatically.
 diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 --- a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
 +++ b/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c
-@@ -259,24 +259,25 @@
+@@ -100,6 +100,8 @@
+ /* Called from the fastboot command loop so an active host keeps U-Boot alive. */
+ void gkiw_fastboot_activity(void)
+ {
+ 	gkiw_fastboot_last = get_timer(0);
++	/* Keep the PMIC backstop live for complete fastboot commands. */
++	pmi8998_watchdog_arm(90);
+ }
+ 
+@@ -259,24 +261,19 @@
   */
  void gkiw_board_preboot(void)
  {
@@ -44,36 +53,6 @@ diff --git a/board/qualcomm/gkiw-msm8998/gkiw-msm8998.c b/board/qualcomm/gkiw-ms
  	printf("gkiw: AP watchdog armed for 30 s\n");
  }
  
-+/* Called only for complete fastboot commands; keep the PMIC backstop live. */
-+void gkiw_board_fastboot_command(void)
-+{
-+	pmi8998_watchdog_arm(90);
-+}
-+
  static void gkiw_power_check(void)
  {
  	int uv, ua = 0, online, charging, current_ret, ret;
-diff --git a/drivers/fastboot/fb_command.c b/drivers/fastboot/fb_command.c
---- a/drivers/fastboot/fb_command.c
-+++ b/drivers/fastboot/fb_command.c
-@@ -286,6 +286,11 @@
- void __weak gkiw_board_fastboot_pet(void)
- {
- }
-+
-+/* Board hook: re-arm a slow backstop for the lifetime of a command. */
-+void __weak gkiw_board_fastboot_command(void)
-+{
-+}
- 
- static bool gkiw_fb_countdown_active;
- static bool gkiw_fb_countdown_timed_out_flag;
-@@ -345,6 +350,7 @@
- 	char *cmd_parameter;
- 
- 	gkiw_fastboot_activity();
- 	gkiw_board_fastboot_pet();
-+	gkiw_board_fastboot_command();
- 	if (gkiw_fb_countdown_active && !gkiw_fb_is_passive_probe(cmd_string)) {
- 		printf("gkiw: sdboot: cancelled by fastboot cmd '%s'\n",
- 		       cmd_string);

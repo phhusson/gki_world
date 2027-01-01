@@ -1,0 +1,128 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] usb: dwc3: gadget: use DWC3_VER_IS_PRIOR / DWC3_IP_IS helpers
+
+Use the version-comparison macros so DWC31 cores (e.g. Kirin 970) are
+handled properly instead of comparing dwc->revision directly.
+
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 24ae0c23..1396cb39 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -100,7 +100,7 @@ int dwc3_gadget_set_link_state(struct dwc3 *dwc, enum dwc3_link_state state)
+ 	 * Wait until device controller is ready. Only applies to 1.94a and
+ 	 * later RTL.
+ 	 */
+-	if (dwc->revision >= DWC3_REVISION_194A) {
++	if (!DWC3_VER_IS_PRIOR(DWC3, 194A)) {
+ 		while (--retries) {
+ 			reg = dwc3_readl(dwc->regs, DWC3_DSTS);
+ 			if (reg & DWC3_DSTS_DCNRD)
+@@ -124,7 +124,7 @@ int dwc3_gadget_set_link_state(struct dwc3 *dwc, enum dwc3_link_state state)
+ 	 * The following code is racy when called from dwc3_gadget_wakeup,
+ 	 * and is not needed, at least on newer versions
+ 	 */
+-	if (dwc->revision >= DWC3_REVISION_194A)
++	if (!DWC3_VER_IS_PRIOR(DWC3, 194A))
+ 		return 0;
+ 
+ 	/* wait for a change in DSTS */
+@@ -1351,7 +1351,7 @@ static int dwc3_gadget_wakeup(struct usb_gadget *g)
+ 	}
+ 
+ 	/* Recent versions do this automatically */
+-	if (dwc->revision < DWC3_REVISION_194A) {
++	if (DWC3_VER_IS_PRIOR(DWC3, 194A)) {
+ 		/* write zeroes to Link Change Request */
+ 		reg = dwc3_readl(dwc->regs, DWC3_DCTL);
+ 		reg &= ~DWC3_DCTL_ULSTCHNGREQ_MASK;
+@@ -1400,12 +1400,12 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
+ 
+ 	reg = dwc3_readl(dwc->regs, DWC3_DCTL);
+ 	if (is_on) {
+-		if (dwc->revision <= DWC3_REVISION_187A) {
++		if (DWC3_IP_IS(DWC3) && dwc->revision <= DWC3_REVISION_187A) {
+ 			reg &= ~DWC3_DCTL_TRGTULST_MASK;
+ 			reg |= DWC3_DCTL_TRGTULST_RX_DET;
+ 		}
+ 
+-		if (dwc->revision >= DWC3_REVISION_194A)
++		if (!DWC3_VER_IS_PRIOR(DWC3, 194A))
+ 			reg &= ~DWC3_DCTL_KEEP_CONNECT;
+ 		reg |= DWC3_DCTL_RUN_STOP;
+ 
+@@ -1523,7 +1523,7 @@ static int dwc3_gadget_start(struct usb_gadget *g,
+ 	 * STAR#9000525659: Clock Domain Crossing on DCTL in
+ 	 * USB 2.0 Mode
+ 	 */
+-	if (dwc->revision < DWC3_REVISION_220A) {
++	if (DWC3_VER_IS_PRIOR(DWC3, 220A)) {
+ 		reg |= DWC3_DCFG_SUPERSPEED;
+ 	} else {
+ 		switch (dwc->maximum_speed) {
+@@ -1905,7 +1905,7 @@ static void dwc3_endpoint_transfer_complete(struct dwc3 *dwc,
+ 	 * WORKAROUND: This is the 2nd half of U1/U2 -> U0 workaround.
+ 	 * See dwc3_gadget_linksts_change_interrupt() for 1st half.
+ 	 */
+-	if (dwc->revision < DWC3_REVISION_183A) {
++	if (DWC3_VER_IS_PRIOR(DWC3, 183A)) {
+ 		u32		reg;
+ 		int		i;
+ 
+@@ -2178,7 +2178,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
+ 	 * STAR#9000466709: RTL: Device : Disconnect event not
+ 	 * generated if setup packet pending in FIFO
+ 	 */
+-	if (dwc->revision < DWC3_REVISION_188A) {
++	if (DWC3_VER_IS_PRIOR(DWC3, 188A)) {
+ 		if (dwc->setup_packet_pending)
+ 			dwc3_gadget_disconnect_interrupt(dwc);
+ 	}
+@@ -2253,7 +2253,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
+ 		 * STAR#9000483510: RTL: SS : USB3 reset event may
+ 		 * not be generated always when the link enters poll
+ 		 */
+-		if (dwc->revision < DWC3_REVISION_190A)
++		if (DWC3_VER_IS_PRIOR(DWC3, 190A))
+ 			dwc3_gadget_reset_interrupt(dwc);
+ 
+ 		dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(512);
+@@ -2280,7 +2280,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
+ 
+ 	/* Enable USB2 LPM Capability */
+ 
+-	if ((dwc->revision > DWC3_REVISION_194A)
++	if ((!DWC3_IP_IS(DWC3) || dwc->revision > DWC3_REVISION_194A)
+ 			&& (speed != DWC3_DCFG_SUPERSPEED)) {
+ 		reg = dwc3_readl(dwc->regs, DWC3_DCFG);
+ 		reg |= DWC3_DCFG_LPM_CAP;
+@@ -2297,10 +2297,10 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
+ 		 * BESL value in the LPM token is less than or equal to LPM
+ 		 * NYET threshold.
+ 		 */
+-		if (dwc->revision < DWC3_REVISION_240A	&& dwc->has_lpm_erratum)
++		if (DWC3_VER_IS_PRIOR(DWC3, 240A) && dwc->has_lpm_erratum)
+ 			WARN(true, "LPM Erratum not available on dwc3 revisisions < 2.40a\n");
+ 
+-		if (dwc->has_lpm_erratum && dwc->revision >= DWC3_REVISION_240A)
++		if (dwc->has_lpm_erratum && !DWC3_VER_IS_PRIOR(DWC3, 240A))
+ 			reg |= DWC3_DCTL_LPM_ERRATA(dwc->lpm_nyet_threshold);
+ 
+ 		dwc3_gadget_dctl_write_safe(dwc, reg);
+@@ -2369,7 +2369,7 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
+ 	 * operational mode
+ 	 */
+ 	pwropt = DWC3_GHWPARAMS1_EN_PWROPT(dwc->hwparams.hwparams1);
+-	if ((dwc->revision < DWC3_REVISION_250A) &&
++	if (DWC3_VER_IS_PRIOR(DWC3, 250A) &&
+ 			(pwropt != DWC3_GHWPARAMS1_EN_PWROPT_HIB)) {
+ 		if ((dwc->link_state == DWC3_LINK_STATE_U3) &&
+ 				(next == DWC3_LINK_STATE_RESUME)) {
+@@ -2396,7 +2396,7 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
+ 	 * STAR#9000446952: RTL: Device SS : if U1/U2 ->U0 takes >128us
+ 	 * core send LGO_Ux entering U0
+ 	 */
+-	if (dwc->revision < DWC3_REVISION_183A) {
++	if (DWC3_VER_IS_PRIOR(DWC3, 183A)) {
+ 		if (next == DWC3_LINK_STATE_U0) {
+ 			u32	u1u2;
+ 			u32	reg;

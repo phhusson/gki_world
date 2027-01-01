@@ -546,23 +546,6 @@
 +&ufs_0 {
 +	status = "okay";
 +};
---- a/drivers/fastboot/fb_getvar.c
-+++ b/drivers/fastboot/fb_getvar.c
-@@ -371,8 +371,12 @@
- 	struct blk_desc *dev_desc;
- 	struct disk_partition part_info;
- 
--	r = fastboot_mmc_get_part_info(part_name, &dev_desc, &part_info,
--				       response);
-+	if (CONFIG_IS_ENABLED(FASTBOOT_FLASH_BLOCK))
-+		r = fastboot_block_get_part_info(part_name, &dev_desc, &part_info,
-+						 response);
-+	else
-+		r = fastboot_mmc_get_part_info(part_name, &dev_desc, &part_info,
-+					       response);
- 	if (r >= 0) {
- #ifdef CONFIG_XPL_BUILD
- 		/* SPL does not pull in filesystem probing just for this getvar. */
 --- a/board/samsung/exynos-mobile/exynos-mobile.c
 +++ b/board/samsung/exynos-mobile/exynos-mobile.c
 @@ -28,6 +28,7 @@

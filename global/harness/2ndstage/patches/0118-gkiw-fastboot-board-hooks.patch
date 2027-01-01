@@ -1,0 +1,68 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Subject: [PATCH] fastboot: add gkiw_fastboot_data_activity and gkiw_board_fastboot_tick hooks
+
+Expose weak board hooks for fastboot download data transfers and USB poll
+loop iterations so SoC/board layers do not need to patch fb_command.c or
+fb_usb.c directly.
+
+--- a/include/gkiw.h
++++ b/include/gkiw.h
+@@ -18,6 +18,12 @@
+ /* Board hook: called for every fastboot command received from the host. */
+ void gkiw_fastboot_activity(void);
+ 
++/* Board hook: called for every fastboot download data chunk received. */
++void gkiw_fastboot_data_activity(void);
++
++/* Board hook: called on each iteration of the USB fastboot poll loop. */
++void gkiw_board_fastboot_tick(void);
++
+ /* Optional fastboot idle countdown (aborted by any fastboot command). */
+ void gkiw_fastboot_countdown_start(unsigned int timeout_ms);
+ void gkiw_fastboot_countdown_cancel(void);
+ 
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -282,6 +282,11 @@
+ {
+ }
+ 
++/* Board hook: called for every fastboot download data chunk received. */
++__weak void gkiw_fastboot_data_activity(void)
++{
++}
++
+ static bool gkiw_fb_countdown_active;
+ static bool gkiw_fb_countdown_timed_out_flag;
+ static ulong gkiw_fb_countdown_start_ms;
+@@ -476,6 +481,9 @@
+ #define BYTES_PER_DOT	0x20000
+ 	u32 pre_dot_num, now_dot_num;
+ 
++	/* A long image transfer must not trip a fastboot idle timer. */
++	gkiw_fastboot_data_activity();
++
+ 	if (fastboot_data_len == 0 ||
+ 	    (fastboot_bytes_received + fastboot_data_len) >
+ 	    fastboot_bytes_expected) {
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -28,6 +28,10 @@
+ void __weak gkiw_fastboot_poll(void)
+ {
+ }
++
++void __weak gkiw_board_fastboot_tick(void)
++{
++}
+ 
+ int fastboot_usb_run(int controller_index, void *buf_addr, u32 buf_size)
+ {
+@@ -78,6 +82,7 @@
+ 			break;
+ 		}
+ 		gkiw_fastboot_poll();
++		gkiw_board_fastboot_tick();
+ 		schedule();
+ 		dm_usb_gadget_handle_interrupts(udc);
+ 	}
