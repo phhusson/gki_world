@@ -153,3 +153,11 @@ sources:
       apetraceclk, dsialtclk, sspclk, msp1clk), while marking rngclk (required
       by TrustZone/ISSW across ApDeepSleep resume) and ab8500_sysclk with
       CLK_IGNORE_UNUSED.
+0039-drm-mcde-ddr50-qos-flip-fastpath-and-err-irq.patch
+    - Original gki_world fix: holds PRCMU_QOS_DDR_OPP = 50 (200 MHz LPDDR2)
+      across mcde_runtime_resume()/mcde_runtime_suspend() (matching Sony
+      board-rio-grande-mcde.c DDR_QOS_VALUE = 50) so DDR_25 cannot starve MCDE
+      FIFO A and vertically shift continuous command-mode DSI panels while
+      preserving DDR_25 in blanked idle; adds an address-only fast path in
+      mcde_plane_atomic_update() for unchanged plane geometry/format flips;
+      and unmasks/rate-limit logs MCDE_IMSCERR (0xFFFF01FF) underrun/fetch IRQs.

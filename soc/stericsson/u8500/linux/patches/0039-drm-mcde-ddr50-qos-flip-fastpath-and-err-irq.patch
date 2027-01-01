@@ -1,0 +1,159 @@
+From: gki_world <gki_world@local>
+Subject: [PATCH] drm/mcde: hold DDR_50 QoS while active, fast-path flips, and log error IRQs
+
+Prevent vertical display shift on DB8500 command-mode DSI panels (e.g.
+Seiko RB443 / R61408) when dynamic DDR OPP scaling is active:
+
+1. Request PRCMU_QOS_DDR_OPP = 50 (200 MHz LPDDR2) in mcde_runtime_resume()
+   and release it in mcde_runtime_suspend() / mcde_remove(), matching Sony
+   Xperia U vendor board-rio-grande-mcde.c (DDR_QOS_VALUE = 50). DDR_25
+   (100 MHz) starves MCDE FIFO A under CPU/GPU load and shifts continuous
+   command-mode DSI frame boundaries vertically, while blanked idle still
+   drops cleanly to DDR_25 once MCDE runtime-suspends.
+2. Fast-path address-only page flips in mcde_plane_atomic_update(): when
+   geometry, format, blending, and z-order are unchanged and no modeset is
+   pending, write only the double-buffered EXTSRC base address registers
+   instead of rewriting live OVL/EXTSRC configuration registers mid-frame.
+3. Unmask MCDE_IMSCERR (0xFFFF01FF) while MCDE is enabled and rate-limit
+   logging of MCDE_MISERR so any FIFO underrun or overlay fetch error is
+   visible in dmesg.
+
+Signed-off-by: gki_world <gki_world@local>
+---
+--- a/drivers/gpu/drm/mcde/mcde_drv.c	2027-01-01 14:47:39.327720572 +0100
++++ b/drivers/gpu/drm/mcde/mcde_drv.c	2027-01-01 14:47:39.329413319 +0100
+@@ -58,6 +58,7 @@
+ #include <linux/dma-buf.h>
+ #include <linux/irq.h>
+ #include <linux/io.h>
++#include <linux/mfd/db8500-prcmu.h>
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -121,7 +122,7 @@
+ 	mcde_display_irq(mcde);
+ 
+ 	if (val)
+-		dev_info(mcde->dev, "some error IRQ\n");
++		dev_warn_ratelimited(mcde->dev, "MCDE error IRQ 0x%08x\n", val);
+ 	writel(val, mcde->regs + MCDE_RISERR);
+ 
+ 	return IRQ_HANDLED;
+@@ -463,6 +464,7 @@
+ 		clk_disable_unprepare(mcde->mcde_clk);
+ 		regulator_disable(mcde->vana);
+ 		regulator_disable(mcde->epod);
++		prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, "mcde");
+ 	}
+ }
+ 
+@@ -478,6 +480,7 @@
+ 	if (ret)
+ 		dev_err(dev, "can't disable EPOD regulator\n");
+ 	usleep_range(50000, 70000);
++	prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, "mcde");
+ 	return 0;
+ }
+ 
+@@ -487,10 +490,20 @@
+ 	struct mcde *mcde = to_mcde(drm);
+ 	int ret;
+ 
++	/*
++	 * Hold DDR at >= DDR_50_OPP (200 MHz) while MCDE is actively scanning
++	 * out (matching vendor board-rio-grande-mcde.c DDR_QOS_VALUE = 50):
++	 * DDR_25_OPP (100 MHz) starves MCDE FIFO A under CPU/GPU load and
++	 * desynchronizes command-mode DSI frame boundaries vertically.
++	 */
++	ret = prcmu_qos_add_requirement(PRCMU_QOS_DDR_OPP, "mcde", 50);
++	if (ret)
++		dev_warn(dev, "failed to request DDR_50 OPP: %d\n", ret);
++
+ 	ret = regulator_enable(mcde->epod);
+ 	if (ret) {
+ 		dev_err(dev, "can't enable EPOD regulator\n");
+-		return ret;
++		goto err_qos;
+ 	}
+ 	ret = regulator_enable(mcde->vana);
+ 	if (ret) {
+@@ -508,6 +521,8 @@
+ 	regulator_disable(mcde->vana);
+ err_epod:
+ 	regulator_disable(mcde->epod);
++err_qos:
++	prcmu_qos_remove_requirement(PRCMU_QOS_DDR_OPP, "mcde");
+ 	return ret;
+ }
+ 
+--- a/drivers/gpu/drm/mcde/mcde_display.c	2027-01-01 14:47:39.327514780 +0100
++++ b/drivers/gpu/drm/mcde/mcde_display.c	2027-01-01 14:47:39.330729358 +0100
+@@ -154,11 +154,13 @@
+ 	writel(0, mcde->regs + MCDE_IMSCPP);
+ 	writel(0, mcde->regs + MCDE_IMSCOVL);
+ 	writel(0, mcde->regs + MCDE_IMSCCHNL);
++	writel(0, mcde->regs + MCDE_IMSCERR);
+ 
+ 	/* Clear any pending IRQs */
+ 	writel(0xFFFFFFFF, mcde->regs + MCDE_RISPP);
+ 	writel(0xFFFFFFFF, mcde->regs + MCDE_RISOVL);
+ 	writel(0xFFFFFFFF, mcde->regs + MCDE_RISCHNL);
++	writel(0xFFFFFFFF, mcde->regs + MCDE_RISERR);
+ }
+ 
+ static void mcde_extsrc_regs(enum mcde_extsrc src, u32 *conf, u32 *cr)
+@@ -1255,6 +1257,9 @@
+ 		dev_dbg(mcde->dev, "started MCDE video FIFO flow\n");
+ 	}
+ 
++	/* Unmask FIFO underrun and overlay fetch error IRQs */
++	writel(0xFFFF01FF, mcde->regs + MCDE_IMSCERR);
++
+ 	/* Enable MCDE with automatic clock gating */
+ 	val = readl(mcde->regs + MCDE_CR);
+ 	val |= MCDE_CR_MCDEEN | MCDE_CR_AUTOCLKG_EN;
+@@ -1381,6 +1386,8 @@
+ 				     struct drm_atomic_state *state)
+ {
+ 	struct drm_plane_state *pstate = plane->state;
++	struct drm_plane_state *old_pstate =
++		drm_atomic_get_old_plane_state(state, plane);
+ 	struct drm_crtc *crtc = pstate->crtc;
+ 	struct mcde *mcde = to_mcde(plane->dev);
+ 	unsigned int idx = plane - mcde->planes;
+@@ -1393,6 +1400,35 @@
+ 		return;
+ 	}
+ 
++	/*
++	 * Fast path for page flips where geometry, format, blending, and
++	 * z-order are unchanged: update only the double-buffered EXTSRC
++	 * base address registers (matching vendor update_overlay_registers_on_the_fly)
++	 * instead of rewriting live OVL/EXTSRC config registers mid-frame.
++	 */
++	if (!drm_atomic_crtc_needs_modeset(crtc->state) &&
++	    old_pstate && old_pstate->crtc == crtc &&
++	    old_pstate->visible && old_pstate->fb &&
++	    old_pstate->fb->format->format == pstate->fb->format->format &&
++	    old_pstate->fb->pitches[0] == pstate->fb->pitches[0] &&
++	    drm_rect_equals(&old_pstate->dst, &pstate->dst) &&
++	    drm_rect_width(&old_pstate->src) == drm_rect_width(&pstate->src) &&
++	    drm_rect_height(&old_pstate->src) == drm_rect_height(&pstate->src) &&
++	    old_pstate->alpha == pstate->alpha &&
++	    old_pstate->pixel_blend_mode == pstate->pixel_blend_mode &&
++	    old_pstate->normalized_zpos == pstate->normalized_zpos) {
++		struct drm_framebuffer *fb = pstate->fb;
++		u32 stride = fb->pitches[0];
++		u32 src_x = pstate->src.x1 >> 16;
++		u32 src_y = pstate->src.y1 >> 16;
++		u32 addr = drm_fb_dma_get_gem_addr(fb, pstate, 0) +
++			   src_y * stride + src_x * fb->format->cpp[0];
++
++		mcde_set_extsrc_addr(mcde, idx, addr, stride);
++		dev_info_once(mcde->dev, "first update of display contents\n");
++		return;
++	}
++
+ 	mcde_configure_overlay_plane(mcde, idx, idx, MCDE_CHANNEL_0, pstate);
+ 	dev_info_once(mcde->dev, "first update of display contents\n");
+ }
