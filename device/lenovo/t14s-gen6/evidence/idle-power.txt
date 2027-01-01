@@ -588,6 +588,24 @@ Pass 25 (real s2idle on zero-PCIe zero-USB-MP zero-TCSR boot):
   in N42ET99W.Cap @ 0x7a8911..0x7a8d00 (incl. "NSFT for SS3 ... => CL5 wake",
   "ERR: Pending Intr", "Could not enter sleep. core=%d ret_val=%d").
 
+Pass 26 (DSDT PEP0 deep scan -> ps8830 retimers hold RPMH_RF_CLK3/4 enabled):
+  1. DSDT.dsl PEP0 scan (lines 6000..52990):
+     - Confirmed PCIE_PLIM_ENABLE_DISABLE_CMD is passed 1 on D0 entry and 0 on D3.
+     - Only clock/regulator/bus votes besides PCIe/USB/display/audio are
+       PPP_RESOURCE_ID_CLK{3..8}_A (RPMH 38.4 MHz XO buffers).
+     - Live check revealed clk3 (rfclka3, 0x45000) and clk4 (rfclka4, 0x45100)
+       were BOTH en=1 prep=1 even on boot-linux-nopcie-nousbmp.itb!
+     - Consumers: ps883x_retimer (6-0008 and 9-0008, USB-C Parade PS8830 retimers).
+  2. Unbinding 6-0008 and 9-0008 dropped both clk3 and clk4 from en=1 -> en=0
+     (bi_tcxo remained en=3 from other parents).
+  3. 25s clean idle (clk3=0, clk4=0, sec=suspended, zero PCIe/USB-MP/TCSR,
+     display blanked, adsp off, cdsp asleep +25.02s):
+     - apss: 532 -> 594 (+62, ~4.39s), cxsd=0, aosd=0, ddr=0,
+       ddr_stats 0xd4/0xd3/0x11=0.
+  Takeaway: ps8830 retimers keep 38.4 MHz RF XO buffers clk3/clk4 on unconditionally,
+  worth fixing later for lower idle power, but still not the sole blocker to ddr > 0.
+
+
 
 
 
