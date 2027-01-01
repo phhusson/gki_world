@@ -1,0 +1,68 @@
+echo "=== ASOUND CARDS ==="
+=== ASOUND CARDS ===
+~ # cat /proc/asound/cards 2>/dev/null
+ 0 [X1E80100LENOVOT]: x1e80100 - X1E80100-LENOVO-Thinkpad-T14s
+                      X1E80100-LENOVO-Thinkpad-T14s
+~ # echo "=== ASOUND PCM ==="
+=== ASOUND PCM ===
+~ # cat /proc/asound/pcm 2>/dev/null
+00-00: MultiMedia1 Playback (*) :  : playback 1
+00-01: MultiMedia2 Playback (*) :  : playback 1
+00-02: MultiMedia3 Capture (*) :  : capture 1
+00-03: MultiMedia4 Capture (*) :  : capture 1
+~ # echo "=== DEV SND ==="
+=== DEV SND ===
+~ # ls -la /dev/snd 2>/dev/null
+total 0
+drwxr-xr-x    2 0        0              160 Jan  1 15:50 [1;34m.[m
+drwxr-xr-x   11 0        0             3380 Jan  1 15:50 [1;34m..[m
+crw-------    1 0        0         116,   6 Jan  1 15:50 [1;35mcontrolC0[m
+crw-------    1 0        0         116,   2 Jan  1 15:50 [1;35mpcmC0D0p[m
+crw-------    1 0        0         116,   3 Jan  1 15:50 [1;35mpcmC0D1p[m
+crw-------    1 0        0         116,   4 Jan  1 15:50 [1;35mpcmC0D2c[m
+crw-------    1 0        0         116,   5 Jan  1 15:50 [1;35mpcmC0D3c[m
+crw-------    1 0        0         116,  33 Jan  1  1970 [1;35mtimer[m
+~ # echo "=== SOUNDWIRE ==="
+=== SOUNDWIRE ===
+~ # for d in /sys/bus/soundwire/devices/*; do echo "$(basename $d): drv=$(basena
+me $(readlink $d/driver 2>/dev/null) 2>/dev/null) status=$(cat $d/status 2>/dev/
+null)"; done
+sdw-master-1-0: drv= status=
+sdw-master-2-0: drv= status=
+sdw-master-3-0: drv= status=
+sdw:1:0:0217:0204:00:0: drv=wsa884x-codec status=Attached
+sdw:1:0:0217:0204:00:1: drv=wsa884x-codec status=Attached
+sdw:2:0:0217:010d:00:4: drv=wcd9380-codec status=Attached
+sdw:3:0:0217:010d:00:3: drv=wcd9380-codec status=Attached
+~ # echo "=== DEFERRED ==="
+=== DEFERRED ===
+~ # mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+~ # cat /sys/kernel/debug/devices_deferred 2>/dev/null
+~ # echo "=== DMESG ==="
+=== DMESG ===
+~ # dmesg | grep -iE "snd|sound|asoc|alsa|swr|soundwire|wcd|wsa|lpass|q6apm|q6pr
+m|gpr|apr|audioreach|tplg|topology|reset-gpio"
+[    0.011444] CPU features: detected: RCpc load-acquire (LDAPR)
+[    0.040941] CPUidle PSCI: Initialized CPU PM domain topology using OSI mode
+[    0.080216] Advanced Linux Sound Architecture Driver Initialized.
+[    0.770295] qcom,apr 6800000.remoteproc:glink-edge.adsp_apps.-1.-1: Adding APR/GPR dev: gprsvc:service:2:1
+[    1.018621] ALSA device list:
+[    1.019879]   No soundcards found.
+[    5.860916] qcom-apm gprsvc:service:2:1: CMD timeout for [1001021] opcode
+[    5.866756] platform 6800000.remoteproc:glink-edge:gpr:service@1:dais: Adding to iommu group 9
+[    5.872419] qcom,apr 6800000.remoteproc:glink-edge.adsp_apps.-1.-1: Adding APR/GPR dev: gprsvc:service:2:2
+[    5.926114] wcd938x_codec audio-codec: bound sdw:2:0:0217:010d:00:4 (ops wcd_sdw_component_ops)
+[    5.931018] wcd938x_codec audio-codec: bound sdw:3:0:0217:010d:00:3 (ops wcd_sdw_component_ops)
+[    5.973595] snd-x1e80100 sound: ASoC: Parent card not yet available, widget card binding deferred
+[    5.986307] ALSA: Control name 'stream0.vol_ctrl0 MultiMedia1 Playback Volume' truncated to 'stream0.vol_ctrl0 MultiMedia1 Playback Volu'
+[    5.991352] ALSA: Control name 'stream1.vol_ctrl1 MultiMedia2 Playback Volume' truncated to 'stream1.vol_ctrl1 MultiMedia2 Playback Volu'
+[    6.000584] input: X1E80100-LENOVO-Thinkpad-T14s Headset Jack as /devices/platform/sound/sound/card0/input7
+~ # echo "=== POWER ==="
+=== POWER ===
+~ # cat /sys/class/power_supply/qcom-battmgr-bat/status /sys/class/power_supply/
+qcom-battmgr-bat/power_now /sys/class/power_supply/qcom-battmgr-bat/voltage_now 
+2>/dev/null
+Charging
+4228000
+13254000
+~ # echo __OK_END__
