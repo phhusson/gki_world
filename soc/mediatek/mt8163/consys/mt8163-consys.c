@@ -6,9 +6,10 @@
  * - Legacy MT8173/MT6735 SPM layout (CONN_PWR_CON=0x280, PWR_STATUS=0x60c/0x610)
  * - MT6323 PMIC vcn18/vcn28/vcn33_bt/vcn33_wifi via DT regulators
  * - Standalone 26 MHz crystal (WMT_SOC.cfg: co_clock_flag=0)
- * - Exposes sysfs boot/wifi knobs and mt8163_consys_wifi_power()
+ * - Exposes debugfs boot/bt/wifi knobs and mt8163_consys_wifi_power()
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/firmware.h>
@@ -136,6 +137,7 @@ struct mt8163_consys {
 	spinlock_t gps_rx_lock;
 	wait_queue_head_t gps_rx_wq;
 	DECLARE_KFIFO(gps_rx_fifo, u8, 16384);
+	struct dentry *dbg_dir;
 };
 
 static struct mt8163_consys *g_consys;
@@ -934,14 +936,6 @@ static void consys_hci_reg_work_fn(struct work_struct *work)
 #define COMBO_IOC_GPS_HWVER		6
 #define COMBO_IOC_GPS_IC_HW_VERSION	7
 #define COMBO_IOC_GPS_IC_FW_VERSION	8
-#define COMBO_IOC_D1_EFUSE_GET		9
-#define COMBO_IOC_RTC_FLAG		10
-#define COMBO_IOC_CO_CLOCK_FLAG		11
-#define COMBO_IOC_TRIGGER_WMT_ASSERT	12
-#define COMBO_IOC_WMT_STATUS		13
-#define COMBO_IOC_TAKE_GPS_WAKELOCK	14
-#define COMBO_IOC_GIVE_GPS_WAKELOCK	15
-#define COMBO_IOC_GET_GPS_LNA_PIN	16
 
 static int stpgps_open(struct inode *inode, struct file *file)
 {
@@ -1075,21 +1069,8 @@ static long stpgps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
 			return -EFAULT;
 		return 0;
-	case COMBO_IOC_RTC_FLAG:
-	case COMBO_IOC_CO_CLOCK_FLAG:
-	case COMBO_IOC_D1_EFUSE_GET:
-	case COMBO_IOC_TRIGGER_WMT_ASSERT:
-	case COMBO_IOC_WMT_STATUS:
-	case COMBO_IOC_TAKE_GPS_WAKELOCK:
-	case COMBO_IOC_GIVE_GPS_WAKELOCK:
-		return 0;
-	case COMBO_IOC_GET_GPS_LNA_PIN:
-		val = 118;
-		if (copy_to_user((void __user *)arg, &val, sizeof(val)))
-			return -EFAULT;
-		return 0;
 	default:
-		return 0;
+		return -ENOTTY;
 	}
 }
 
@@ -1110,51 +1091,41 @@ static const struct file_operations stpgps_fops = {
 	.compat_ioctl	= stpgps_compat_ioctl,
 };
 
-static ssize_t boot_store(struct device *dev, struct device_attribute *attr,
-			  const char *buf, size_t count)
+static int consys_dbg_boot_set(void *data, u64 val)
 {
-	struct mt8163_consys *c = dev_get_drvdata(dev);
+	struct mt8163_consys *c = data;
 	int ret;
 
+	if (!val)
+		return 0;
 	mutex_lock(&c->pwr_lock);
 	ret = consys_power_on(c);
 	mutex_unlock(&c->pwr_lock);
-	return ret ? ret : count;
+	return ret;
 }
-static DEVICE_ATTR_WO(boot);
+DEFINE_DEBUGFS_ATTRIBUTE(consys_dbg_boot_fops, NULL, consys_dbg_boot_set, "%llu\n");
 
-static ssize_t bt_store(struct device *dev, struct device_attribute *attr,
-			const char *buf, size_t count)
+static int consys_dbg_bt_set(void *data, u64 val)
 {
-	struct mt8163_consys *c = dev_get_drvdata(dev);
-	int ret = consys_func_ctrl(c, 0, buf[0] != '0');
+	struct mt8163_consys *c = data;
 
-	return ret ? ret : count;
+	return consys_func_ctrl(c, 0, val != 0);
 }
-static DEVICE_ATTR_WO(bt);
+DEFINE_DEBUGFS_ATTRIBUTE(consys_dbg_bt_fops, NULL, consys_dbg_bt_set, "%llu\n");
 
-static ssize_t wifi_store(struct device *dev, struct device_attribute *attr,
-			  const char *buf, size_t count)
+static int consys_dbg_wifi_set(void *data, u64 val)
 {
-	struct mt8163_consys *c = dev_get_drvdata(dev);
-	int ret = consys_func_ctrl(c, 3, buf[0] != '0');
+	struct mt8163_consys *c = data;
+	int ret = consys_func_ctrl(c, 3, val != 0);
 
-	if (!ret && buf[0] != '0') {
+	if (!ret && val) {
 		dev_dbg(c->dev, "WIFI HIF 0x180f0000: chip_id=%#x whlpcr=%#x whcr=%#x whisr=%#x\n",
 			readl(c->wifi + 0x00), readl(c->wifi + 0x04),
 			readl(c->wifi + 0x0c), readl(c->wifi + 0x10));
 	}
-	return ret ? ret : count;
+	return ret;
 }
-static DEVICE_ATTR_WO(wifi);
-
-static struct attribute *consys_attrs[] = {
-	&dev_attr_boot.attr,
-	&dev_attr_bt.attr,
-	&dev_attr_wifi.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(consys);
+DEFINE_DEBUGFS_ATTRIBUTE(consys_dbg_wifi_fops, NULL, consys_dbg_wifi_set, "%llu\n");
 
 static int mt8163_consys_probe(struct platform_device *pdev)
 {
@@ -1215,9 +1186,15 @@ static int mt8163_consys_probe(struct platform_device *pdev)
 		}
 	}
 
-	ret = sysfs_create_groups(&pdev->dev.kobj, consys_groups);
-	if (ret)
-		return ret;
+	c->dbg_dir = debugfs_create_dir("mt8163_consys", NULL);
+	if (!IS_ERR_OR_NULL(c->dbg_dir)) {
+		debugfs_create_file("boot", 0200, c->dbg_dir, c,
+				    &consys_dbg_boot_fops);
+		debugfs_create_file("bt", 0200, c->dbg_dir, c,
+				    &consys_dbg_bt_fops);
+		debugfs_create_file("wifi", 0200, c->dbg_dir, c,
+				    &consys_dbg_wifi_fops);
+	}
 
 	c->gps_lna_gpio = devm_gpiod_get_optional(&pdev->dev, "gps-lna",
 						  GPIOD_OUT_LOW);

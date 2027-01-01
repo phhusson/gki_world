@@ -32,20 +32,6 @@
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 
-/* SPM legacy layout (MT8163 / MT8173) */
-#define SPM_BASE			0x10006000
-#define SPM_AUDIO_PWR_CON		0x029c
-#define SPM_PWR_STATUS			0x060c
-#define SPM_PWR_STATUS_2ND		0x0610
-#define PWR_STATUS_AUDIO		BIT(24)
-#define PWR_RST_B			BIT(0)
-#define PWR_ISO				BIT(1)
-#define PWR_ON				BIT(2)
-#define PWR_ON_2ND			BIT(3)
-#define PWR_CLK_DIS			BIT(4)
-#define AUDIO_SRAM_PDN_BITS		GENMASK(11, 8)
-#define AUDIO_SRAM_PDN_ACK_BITS		GENMASK(15, 12)
-
 /* MT8163 AFE registers (base 0x11220000) */
 #define AUDIO_TOP_CON0			0x0000
 #define AFE_DAC_CON0			0x0010
@@ -119,7 +105,6 @@ enum mt8163_mic_source {
 struct mt8163_audio {
 	struct device *dev;
 	void __iomem *afe;
-	void __iomem *spm;
 	struct regmap *pmic;
 	struct clk *clk_infra;
 	struct clk *clk_audio;
@@ -140,7 +125,6 @@ struct mt8163_audio {
 	spinlock_t afe_lock;	/* protects AFE IRQ/DAC trigger registers */
 	struct mutex pmic_lock;	/* serializes PMIC, GPIOs & stream power state */
 
-	bool spm_powered;
 	bool dl_powered;
 	bool dl_spk_stage_on;
 	bool ul_powered;
@@ -213,56 +197,27 @@ static void afe_update_bits(struct mt8163_audio *aud, u32 reg, u32 mask, u32 val
 	writel(v, aud->afe + reg);
 }
 
-static struct regmap *mt8163_audio_find_pmic(void)
+static struct regmap *mt8163_audio_get_pmic(struct device *dev)
 {
 	struct device_node *np;
 	struct platform_device *pdev;
 	struct mt6397_chip *chip;
+	struct regmap *regmap;
 
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6323");
+	np = of_parse_phandle(dev->of_node, "mediatek,pmic", 0);
 	if (!np)
-		return NULL;
+		return ERR_PTR(-ENODEV);
+
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!pdev)
-		return NULL;
+		return ERR_PTR(-EPROBE_DEFER);
+
 	chip = platform_get_drvdata(pdev);
+	regmap = chip ? chip->regmap : NULL;
 	put_device(&pdev->dev);
-	return chip ? chip->regmap : NULL;
-}
 
-static int mt8163_audio_spm_power_on(struct mt8163_audio *aud)
-{
-	void __iomem *con = aud->spm + SPM_AUDIO_PWR_CON;
-	int i;
-
-	writel(readl(con) | PWR_ON, con);
-	writel(readl(con) | PWR_ON_2ND, con);
-
-	for (i = 0; i < 1000; i++) {
-		if ((readl(aud->spm + SPM_PWR_STATUS) & PWR_STATUS_AUDIO) &&
-		    (readl(aud->spm + SPM_PWR_STATUS_2ND) & PWR_STATUS_AUDIO))
-			break;
-		udelay(10);
-	}
-	if (i == 1000) {
-		dev_err(aud->dev, "AUDIO MTCMOS power-on timeout\n");
-		return -ETIMEDOUT;
-	}
-
-	writel(readl(con) & ~PWR_CLK_DIS, con);
-	writel(readl(con) & ~PWR_ISO, con);
-	writel(readl(con) | PWR_RST_B, con);
-
-	writel(readl(con) & ~AUDIO_SRAM_PDN_BITS, con);
-	for (i = 0; i < 1000; i++) {
-		if (!(readl(con) & AUDIO_SRAM_PDN_ACK_BITS))
-			break;
-		udelay(10);
-	}
-
-	aud->spm_powered = true;
-	return 0;
+	return regmap ? regmap : ERR_PTR(-EPROBE_DEFER);
 }
 
 static void pmic_top_ctl_trigger(struct regmap *pmic)
@@ -555,9 +510,6 @@ static void mt8163_jack_work(struct work_struct *work)
 		return;
 
 	mutex_lock(&aud->pmic_lock);
-	if (!aud->pmic)
-		aud->pmic = mt8163_audio_find_pmic();
-
 	plugged = gpiod_get_value_cansleep(aud->jack_det_gpio) > 0;
 
 	if (plugged && aud->pmic) {
@@ -712,9 +664,6 @@ static int mt8163_pcm_open(struct snd_pcm_substream *substream)
 	ret = pm_runtime_resume_and_get(aud->dev);
 	if (ret < 0)
 		return ret;
-
-	if (!aud->pmic)
-		aud->pmic = mt8163_audio_find_pmic();
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		runtime->hw = mt8163_dl_hw;
@@ -1229,9 +1178,10 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	if (IS_ERR(aud->afe))
 		return PTR_ERR(aud->afe);
 
-	aud->spm = devm_ioremap(dev, SPM_BASE, 0x1000);
-	if (!aud->spm)
-		return -ENOMEM;
+	aud->pmic = mt8163_audio_get_pmic(dev);
+	if (IS_ERR(aud->pmic))
+		return dev_err_probe(dev, PTR_ERR(aud->pmic),
+				     "failed to get MT6323 PMIC regmap\n");
 
 	aud->irq = platform_get_irq(pdev, 0);
 	if (aud->irq < 0)
@@ -1272,12 +1222,6 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!dev->pm_domain) {
-		ret = mt8163_audio_spm_power_on(aud);
-		if (ret)
-			return ret;
-	}
-
 	platform_set_drvdata(pdev, aud);
 
 	ret = devm_pm_runtime_enable(dev);
@@ -1292,8 +1236,6 @@ static int mt8163_audio_probe(struct platform_device *pdev)
 	writel(0, aud->afe + AFE_IRQ_MCU_CON);
 	writel(0x7f, aud->afe + AFE_IRQ_MCU_CLR);
 	pm_runtime_put(dev);
-
-	aud->pmic = mt8163_audio_find_pmic();
 
 	ret = devm_request_irq(dev, aud->irq, mt8163_afe_irq, 0,
 			       dev_name(dev), aud);

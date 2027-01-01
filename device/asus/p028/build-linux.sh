@@ -38,7 +38,7 @@ if ! grep -q VIDEO_MT8163_CAM "$KERNEL/drivers/soc/mediatek/Kconfig"; then
 	sed -i '/^endmenu$/i\
 config VIDEO_MT8163_CAM\
 \tbool "MediaTek MT8163 V4L2 camera capture driver"\
-\tdepends on VIDEO_DEV\
+\tdepends on VIDEO_DEV && MEDIA_CONTROLLER\
 \tselect VIDEOBUF2_V4L2\
 \tselect VIDEOBUF2_DMA_CONTIG\
 \tselect V4L2_ASYNC\
@@ -172,12 +172,8 @@ if ! grep -q mt6323-battery "$KERNEL/drivers/power/supply/Makefile"; then
 		>> "$KERNEL/drivers/power/supply/Makefile"
 fi
 
-cp "$ROOT/soc/mediatek/mt8163/input/mt8163-kpd.c" \
-   "$KERNEL/drivers/input/keyboard/"
-if ! grep -q mt8163-kpd "$KERNEL/drivers/input/keyboard/Makefile"; then
-	echo 'obj-$(CONFIG_INPUT_KEYBOARD) += mt8163-kpd.o' \
-		>> "$KERNEL/drivers/input/keyboard/Makefile"
-fi
+rm -f "$KERNEL/drivers/input/keyboard/mt8163-kpd.c"
+sed -i '/mt8163-kpd/d' "$KERNEL/drivers/input/keyboard/Makefile"
 
 cp "$ROOT/global/drivers/net/wireless/mediatek-consys"/mt6739-wifi*.c \
    "$ROOT/global/drivers/net/wireless/mediatek-consys/mt6739-wifi.h" \

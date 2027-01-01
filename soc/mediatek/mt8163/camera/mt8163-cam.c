@@ -26,6 +26,8 @@
 #include <linux/regmap.h>
 #include <linux/spinlock.h>
 
+#include <media/media-device.h>
+#include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -100,6 +102,7 @@ struct mt8163_cam_port {
 	unsigned int lanes;
 	struct v4l2_subdev *sd;
 	struct video_device vdev;
+	struct media_pad pad;
 	struct vb2_queue vb2_q;
 	struct mutex lock;
 	struct v4l2_pix_format pix;
@@ -134,6 +137,8 @@ struct mt8163_cam {
 	unsigned int mclk_refcnt;
 
 	struct v4l2_device v4l2_dev;
+	struct media_device mdev;
+	bool mdev_registered;
 	struct v4l2_async_notifier notifier;
 	struct mt8163_cam_port ports[MT8163_CAM_MAX_PORTS];
 
@@ -629,8 +634,7 @@ static int mt8163_vidioc_querycap(struct file *file, void *priv,
 
 	strscpy(cap->driver, "mt8163-cam", sizeof(cap->driver));
 	snprintf(cap->card, sizeof(cap->card), "mt8163-cam-%s", port->sd->name);
-	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:mt8163-cam-%u",
-		 port->id);
+	strscpy(cap->bus_info, "platform:mt8163-cam", sizeof(cap->bus_info));
 	return 0;
 }
 
@@ -805,7 +809,7 @@ static int mt8163_cam_async_bound(struct v4l2_async_notifier *notifier,
 	struct v4l2_subdev_state *sd_state;
 	struct vb2_queue *q;
 	struct video_device *vdev;
-	int ret;
+	int src_pad, ret;
 
 	if (!port)
 		return -ENODEV;
@@ -859,9 +863,30 @@ static int mt8163_cam_async_bound(struct v4l2_async_notifier *notifier,
 			    V4L2_CAP_READWRITE;
 	video_set_drvdata(vdev, port);
 
-	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	port->pad.flags = MEDIA_PAD_FL_SINK;
+	ret = media_entity_pads_init(&vdev->entity, 1, &port->pad);
 	if (ret)
 		return ret;
+
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	if (ret) {
+		media_entity_cleanup(&vdev->entity);
+		return ret;
+	}
+
+	src_pad = media_entity_get_fwnode_pad(&sd->entity, sd->fwnode,
+					      MEDIA_PAD_FL_SOURCE);
+	if (src_pad < 0)
+		src_pad = 0;
+
+	ret = media_create_pad_link(&sd->entity, src_pad, &vdev->entity, 0,
+				    MEDIA_LNK_FL_ENABLED |
+				    MEDIA_LNK_FL_IMMUTABLE);
+	if (ret) {
+		video_unregister_device(vdev);
+		media_entity_cleanup(&vdev->entity);
+		return ret;
+	}
 
 	dev_info(cam->dev, "bound %s on CSI%u (%u lanes) -> /dev/%s (%ux%u)\n",
 		 sd->name, port->id, port->lanes,
@@ -881,15 +906,37 @@ static void mt8163_cam_async_unbind(struct v4l2_async_notifier *notifier,
 	for (i = 0; i < MT8163_CAM_MAX_PORTS; i++) {
 		if (cam->ports[i].sd == sd) {
 			video_unregister_device(&cam->ports[i].vdev);
+			media_entity_cleanup(&cam->ports[i].vdev.entity);
 			cam->ports[i].sd = NULL;
 			break;
 		}
 	}
 }
 
+static int mt8163_cam_async_complete(struct v4l2_async_notifier *notifier)
+{
+	struct mt8163_cam *cam = container_of(notifier, struct mt8163_cam,
+					      notifier);
+	int ret;
+
+	ret = v4l2_device_register_subdev_nodes(&cam->v4l2_dev);
+	if (ret)
+		return ret;
+
+	if (!cam->mdev_registered) {
+		ret = media_device_register(&cam->mdev);
+		if (ret)
+			return ret;
+		cam->mdev_registered = true;
+	}
+
+	return 0;
+}
+
 static const struct v4l2_async_notifier_operations mt8163_cam_async_ops = {
 	.bound = mt8163_cam_async_bound,
 	.unbind = mt8163_cam_async_unbind,
+	.complete = mt8163_cam_async_complete,
 };
 
 /* ---------- Platform driver ---------- */
@@ -1011,9 +1058,18 @@ static int mt8163_cam_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	cam->mdev.dev = &pdev->dev;
+	strscpy(cam->mdev.model, "mt8163-cam", sizeof(cam->mdev.model));
+	strscpy(cam->mdev.bus_info, "platform:mt8163-cam",
+		sizeof(cam->mdev.bus_info));
+	media_device_init(&cam->mdev);
+	cam->v4l2_dev.mdev = &cam->mdev;
+
 	ret = v4l2_device_register(&pdev->dev, &cam->v4l2_dev);
-	if (ret)
+	if (ret) {
+		media_device_cleanup(&cam->mdev);
 		return ret;
+	}
 
 	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
 	cam->notifier.ops = &mt8163_cam_async_ops;
@@ -1036,6 +1092,7 @@ static int mt8163_cam_probe(struct platform_device *pdev)
 err_nf:
 	v4l2_async_nf_cleanup(&cam->notifier);
 	v4l2_device_unregister(&cam->v4l2_dev);
+	media_device_cleanup(&cam->mdev);
 	return ret;
 }
 
@@ -1045,7 +1102,10 @@ static void mt8163_cam_remove(struct platform_device *pdev)
 
 	v4l2_async_nf_unregister(&cam->notifier);
 	v4l2_async_nf_cleanup(&cam->notifier);
+	if (cam->mdev_registered)
+		media_device_unregister(&cam->mdev);
 	v4l2_device_unregister(&cam->v4l2_dev);
+	media_device_cleanup(&cam->mdev);
 }
 
 static const struct of_device_id mt8163_cam_of_match[] = {

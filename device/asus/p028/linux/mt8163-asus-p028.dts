@@ -132,7 +132,7 @@
 	mt6323_battery: battery-monitor {
 		compatible = "mediatek,mt6323-battery";
 		mediatek,pmic = <&pmic>;
-		mediatek,charger-supply-name = "bq25890-charger-0";
+		power-supplies = <&charger>;
 		monitored-battery = <&battery>;
 	};
 };
@@ -158,7 +158,9 @@
 
 &kpd {
 	status = "okay";
-	mediatek,kpd-key-debounce = <1024>;
+	keypad,num-rows = <3>;
+	keypad,num-columns = <3>;
+	debounce-delay-ms = <32>;
 	linux,keymap = <0x00000073>; /* row 0, col 0 -> KEY_VOLUMEUP (115) */
 };
 
@@ -424,46 +426,28 @@
 	regulator-max-microvolt = <1200000>;
 };
 
-/ {
-	cam: camera@15004000 {
-		compatible = "mediatek,mt8163-cam";
-		reg = <0x0 0x15004000 0x0 0x4000>,
-		      <0x0 0x15008000 0x0 0x1000>,
-		      <0x0 0x15000000 0x0 0x1000>,
-		      <0x0 0x15001000 0x0 0x1000>,
-		      <0x0 0x10217000 0x0 0x100>,
-		      <0x0 0x10218000 0x0 0x100>;
-		reg-names = "isp", "seninf", "imgsys", "larb2", "csi0", "csi1";
-		interrupt-parent = <&sysirq>;
-		interrupts = <GIC_SPI 219 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&mmsys CLK_MM_CAM_MDP>,
-			 <&topckgen CLK_TOP_UNIVPLL_D26>;
-		clock-names = "cam_mdp", "univpll_d26";
-		power-domains = <&spm_power MT8163_POWER_DOMAIN_ISP>;
-		mediatek,topckgen = <&topckgen>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&cam_mclk_default>;
-		#clock-cells = <0>;
-		clock-output-names = "cmmclk";
+&cam {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&cam_mclk_default>;
 
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
 
-			port@0 {
-				reg = <0>;
-				cam_csi0_in: endpoint {
-					remote-endpoint = <&ov5670_out>;
-					data-lanes = <1 2>;
-				};
+		port@0 {
+			reg = <0>;
+			cam_csi0_in: endpoint {
+				remote-endpoint = <&ov5670_out>;
+				data-lanes = <1 2>;
 			};
+		};
 
-			port@1 {
-				reg = <1>;
-				cam_csi1_in: endpoint {
-					remote-endpoint = <&ov2680_out>;
-					data-lanes = <1>;
-				};
+		port@1 {
+			reg = <1>;
+			cam_csi1_in: endpoint {
+				remote-endpoint = <&ov2680_out>;
+				data-lanes = <1>;
 			};
 		};
 	};

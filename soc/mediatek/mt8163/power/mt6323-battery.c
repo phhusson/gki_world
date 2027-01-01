@@ -45,7 +45,6 @@ struct mt6323_battery {
 	struct device *dev;
 	struct regmap *regmap;
 	struct power_supply *psy;
-	const char *charger_name;
 	struct mutex lock;
 	struct delayed_work work;
 	int last_capacity;
@@ -131,10 +130,11 @@ out_unlock:
 
 static struct power_supply *mt6323_battery_get_charger(struct mt6323_battery *bat)
 {
-	if (!bat->charger_name || !bat->charger_name[0])
-		return NULL;
+	struct power_supply *psy;
 
-	return power_supply_get_by_name(bat->charger_name);
+	psy = power_supply_get_by_reference(dev_fwnode(bat->dev),
+					    "power-supplies");
+	return IS_ERR(psy) ? NULL : psy;
 }
 
 static int mt6323_battery_read_uv(struct mt6323_battery *bat, int *uv)
@@ -354,12 +354,20 @@ static const enum power_supply_property mt6323_battery_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 };
 
+static void mt6323_battery_external_power_changed(struct power_supply *psy)
+{
+	struct mt6323_battery *bat = power_supply_get_drvdata(psy);
+
+	mod_delayed_work(system_wq, &bat->work, 0);
+}
+
 static const struct power_supply_desc mt6323_battery_desc = {
 	.name = "mt6323-battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = mt6323_battery_props,
 	.num_properties = ARRAY_SIZE(mt6323_battery_props),
 	.get_property = mt6323_battery_get_property,
+	.external_power_changed = mt6323_battery_external_power_changed,
 };
 
 static int mt6323_battery_probe(struct platform_device *pdev)
@@ -381,9 +389,6 @@ static int mt6323_battery_probe(struct platform_device *pdev)
 
 	bat->dev = dev;
 	bat->regmap = regmap;
-	if (of_property_read_string(dev->of_node, "mediatek,charger-supply-name",
-				    &bat->charger_name))
-		bat->charger_name = "bq25890-charger-0";
 
 	mutex_init(&bat->lock);
 	bat->last_capacity = -1;
@@ -405,8 +410,7 @@ static int mt6323_battery_probe(struct platform_device *pdev)
 
 	schedule_delayed_work(&bat->work, 0);
 
-	dev_info(dev, "MT6323 AUXADC battery monitor registered (charger=%s)\n",
-		 bat->charger_name);
+	dev_info(dev, "MT6323 AUXADC battery monitor registered\n");
 	return 0;
 }
 
