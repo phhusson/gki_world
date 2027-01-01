@@ -1,0 +1,25 @@
+From: Pierre-Hugues Husson <phh@phh.me>
+Date: Fri, 01 Jan 2027 18:31:32 +0100
+Subject: [PATCH] drm/msm/hdmi: widen ACTIVE_HSYNC.END field to 13 bits
+
+On 3840x2160 modes (e.g. VIC 97: hstart=384, hend=4224=0x1080),
+the 12-bit HDMI_ACTIVE_HSYNC_END mask (0x0fff0000 / high=27)
+truncates hend to 0x0080 (128 < 384). Widen it to 13 bits
+(0x1fff0000 / high=28) to match ACTIVE_HSYNC.START, ACTIVE_VSYNC,
+and TOTAL.
+
+Verified live on APQ8098 (fbx7hd) at 3840x2160@60 (0x10800180).
+---
+diff --git a/drivers/gpu/drm/msm/registers/display/hdmi.xml b/drivers/gpu/drm/msm/registers/display/hdmi.xml
+index 0ebb96297..a14881da3 100644
+--- a/drivers/gpu/drm/msm/registers/display/hdmi.xml
++++ b/drivers/gpu/drm/msm/registers/display/hdmi.xml
+@@ -504,7 +504,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 
+ 	<reg32 offset="0x002b4" name="ACTIVE_HSYNC">
+ 		<bitfield name="START" low="0" high="12" type="uint"/>
+-		<bitfield name="END" low="16" high="27" type="uint"/>
++		<bitfield name="END" low="16" high="28" type="uint"/>
+ 	</reg32>
+ 	<reg32 offset="0x002b8" name="ACTIVE_VSYNC">
+ 		<bitfield name="START" low="0" high="12" type="uint"/>
