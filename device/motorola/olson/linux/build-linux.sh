@@ -95,7 +95,10 @@ cp "$QSEECOM_DIR/qseecom.ko" "$R/lib/modules/qseecom.ko"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-ntp" "$ROOT/global/harness/linux/gkiw-ntp.c"
 "$CC" -static -O2 -s -o "$R/bin/gkiw-gnss-xtra-raw" "$DEV/linux/gkiw-gnss-xtra-raw.c"
 "$CC" -static -O2 -s -I"$ROOT/global/harness/linux" -o "$R/bin/gkiw-gnss-field" "$DEV/linux/gkiw-gnss-field.c"
+"$CC" -static -O2 -s -o "$R/bin/uim_remote" "$ROOT/soc/qcom/uim_remote.c"
+"$CC" -static -O2 -s -o "$R/bin/qmi_dpm_wds" "$ROOT/soc/qcom/qmi_dpm_wds.c"
 cp "$DEV/linux/gkiw-gnss-agps.sh" "$R/bin/gkiw-gnss-agps"
+cp "$DEV/linux/gkiw-modem-data.sh" "$R/bin/gkiw-modem-data"
 cp "$ROOT/global/harness/linux/pet-wdt.sh" "$R/bin/pet-wdt"
 cp "$ROOT/global/harness/linux/logcat.sh" "$R/bin/logcat"
 cp "$DEV/linux/boot.sh" "$R/etc/gkiw/boot.sh"
@@ -201,6 +204,7 @@ chmod +x "$R/init" "$R/bin/busybox" "$R/bin/gkiw-adbd" "$R/bin/i2cscan" \
 	"$R/bin/rmtfs" "$R/bin/tqftpserv" \
 	"$R/bin/gkiw-ntp" "$R/bin/gkiw-gnss-xtra-raw" \
 	"$R/bin/gkiw-gnss-agps" "$R/bin/gkiw-gnss-field" \
+	"$R/bin/uim_remote" "$R/bin/qmi_dpm_wds" "$R/bin/gkiw-modem-data" \
 	"$R/bin/pet-wdt" "$R/bin/logcat" "$R/etc/gkiw/boot.sh"
 
 (cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9) \
