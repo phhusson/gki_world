@@ -668,10 +668,11 @@ static void wv_handle_rpmb(const uint8_t *req, uint8_t *rsp)
 						fr[505];
 				int allow_fp = getenv("WV_ALLOW_FP_RPMB") &&
 					strcmp(getenv("WV_ALLOW_FP_RPMB"), "0") != 0;
-				if (addr != 0xb8 && !(allow_fp && addr == 0x98)) {
+				if (addr != 0xb8 && addr != 0x3c0 &&
+				    !(allow_fp && addr == 0x98)) {
 					ok = 0;
 					fprintf(stderr,
-						"qcom-supplicant: refusing RPMB write to addr %#x (only _Alt @0xb8 allowed%s)\n",
+						"qcom-supplicant: refusing RPMB write to addr %#x (only _Alt @0xb8/0x3c0 allowed%s)\n",
 						addr, allow_fp ? " + FP @0x98" : "");
 					break;
 				}

@@ -51,6 +51,21 @@
 			record-size = <0x10000>;
 		};
 
+		qseecom_ta: qseecom-ta@9e400000 {
+			reg = <0x0 0x9e400000 0x0 0x200000>;
+			no-map;
+		};
+
+		qseecom_shm: qseecom-shm@9f400000 {
+			reg = <0x0 0x9f400000 0x0 0x200000>;
+			no-map;
+		};
+
+		qseecom_lst: qseecom-lst@9f600000 {
+			reg = <0x0 0x9f600000 0x0 0x100000>;
+			no-map;
+		};
+
 		/* 2ndstage console log ring (two 64 KiB slots). */
 		gkiw_uboot_log: memory@89100000 {
 			reg = <0x0 0x89100000 0x0 0x20000>;
@@ -633,6 +648,52 @@
 &venus {
 	firmware-name = FBX_VENUS_FW;
 	status = "okay";
+
+	secure_bitstream_cb: secure-bitstream-cb {
+		compatible = "qcom,venus-secure-cb";
+		label = "venus_sec_bitstream";
+		iommus = <&mmss_smmu 0x500>,
+			 <&mmss_smmu 0x502>,
+			 <&mmss_smmu 0x509>,
+			 <&mmss_smmu 0x50a>,
+			 <&mmss_smmu 0x50b>,
+			 <&mmss_smmu 0x50e>,
+			 <&mmss_smmu 0x526>,
+			 <&mmss_smmu 0x529>,
+			 <&mmss_smmu 0x52b>;
+		qcom,iommu-vmid = <0x9>;
+		qcom,virtual-addr-pool = <0x4b000000 0x25800000>;
+		qcom,buffer-types = <0x241>;
+	};
+
+	secure_pixel_cb: secure-pixel-cb {
+		compatible = "qcom,venus-secure-cb";
+		label = "venus_sec_pixel";
+		iommus = <&mmss_smmu 0x504>,
+			 <&mmss_smmu 0x50c>,
+			 <&mmss_smmu 0x510>,
+			 <&mmss_smmu 0x52c>;
+		qcom,iommu-vmid = <0xa>;
+		qcom,virtual-addr-pool = <0x25800000 0x25800000>;
+		qcom,buffer-types = <0x106>;
+	};
+
+	secure_non_pixel_cb: secure-non-pixel-cb {
+		compatible = "qcom,venus-secure-cb";
+		label = "venus_sec_non_pixel";
+		iommus = <&mmss_smmu 0x505>,
+			 <&mmss_smmu 0x507>,
+			 <&mmss_smmu 0x508>,
+			 <&mmss_smmu 0x50d>,
+			 <&mmss_smmu 0x50f>,
+			 <&mmss_smmu 0x525>,
+			 <&mmss_smmu 0x528>,
+			 <&mmss_smmu 0x52d>,
+			 <&mmss_smmu 0x540>;
+		qcom,iommu-vmid = <0xa>;
+		qcom,virtual-addr-pool = <0x1000000 0x24800000>;
+		qcom,buffer-types = <0x480>;
+	};
 };
 #endif
 

@@ -160,11 +160,13 @@ index 226265b31..0ffef9460 100644
 +		return -EINVAL;
 +
 +	alloc_len = PAGE_ALIGN(img_len);
-+	buf = memremap(0x9e400000, alloc_len, MEMREMAP_WC);
++	buf = alloc_pages_exact(alloc_len, GFP_KERNEL | GFP_DMA);
 +	if (!buf)
 +		return -ENOMEM;
 +
 +	memcpy(buf, img_data, img_len);
++	dcache_clean_inval_poc((unsigned long)buf, (unsigned long)buf + alloc_len);
++	wmb();
 +
 +	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
 +	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
@@ -172,10 +174,17 @@ index 226265b31..0ffef9460 100644
 +	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
 +	desc.args[0] = mdt_len;
 +	desc.args[1] = img_len;
-+	desc.args[2] = 0x9e400000;
++	desc.args[2] = virt_to_phys(buf);
 +
 +	status = qcom_scm_qseecom_call(&desc, &res);
-+	memunmap(buf);
++	if (!status && (res.result == QSEECOM_RESULT_INCOMPLETE ||
++			res.result == QSEECOM_RESULT_BLOCKED_ON_LISTENER))
++		status = qcom_scm_qseecom_process_blocked(&res);
++	if (status == -EINVAL) {
++		desc.cmd = 7; /* TZ_OS_LOAD_SERVICES_IMAGE_ID */
++		status = qcom_scm_qseecom_call(&desc, &res);
++	}
++	free_pages_exact(buf, alloc_len);
 +
 +	if (result)
 +		*result = res.result;

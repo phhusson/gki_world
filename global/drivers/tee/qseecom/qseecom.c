@@ -180,7 +180,7 @@ static long qseecom_tz_cmd(struct qseecom_dev *qsee, u32 app_id, u32 func,
 		u_cmd = req.cmd_ptr;
 		out_req = req;
 
-		in_buf = alloc_pages_exact(req.input_len, GFP_KERNEL);
+		in_buf = alloc_pages_exact(req.input_len, GFP_KERNEL | GFP_DMA);
 		if (!in_buf)
 			return -ENOMEM;
 		if (out_dmabuf) {
@@ -331,7 +331,7 @@ out_tz_free:
 		u_cmd = req.cmd_ptr;
 		out_req = req;
 
-		in_buf = alloc_pages_exact(req.input_len, GFP_KERNEL);
+		in_buf = alloc_pages_exact(req.input_len, GFP_KERNEL | GFP_DMA);
 		if (!in_buf)
 			return -ENOMEM;
 

@@ -1,0 +1,46 @@
+From: Antigravity <noreply@local>
+Subject: [PATCH] media: venus: enable MSM8998 CP ranges and tolerate -EBUSY suspend on probe
+
+Add the MSM8998 Content Protection virtual address ranges (from Freebox
+4.4 DTS: cp_size=0x70800000, cp_nonpixel=0x1000000+0x24800000) so
+venus_boot() calls qcom_scm_mem_protect_video_var() for secure decode.
+Also ensure np_reserve_size covers cp_size and treat -EBUSY from
+pm_runtime_put_sync() at the end of venus_probe() as non-fatal.
+
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -609,6 +609,8 @@ static int venus_probe(struct platform_device *pdev)
+ 	if (core->res->cp_nonpixel_size)
+ 		np_reserve_size = core->res->cp_nonpixel_start +
+ 				  core->res->cp_nonpixel_size;
++	if (core->res->cp_size > np_reserve_size)
++		np_reserve_size = core->res->cp_size;
+ 
+ 	ret = venus_reserve_iova_region(dev, &core->iova_state, VENUS_NP_RESERVE_IOVA_START,
+ 					np_reserve_size);
+@@ -699,11 +701,13 @@ static int venus_probe(struct platform_device *pdev)
+ 		goto err_of_depopulate;
+ 
+ 	ret = pm_runtime_put_sync(dev);
+-	if (ret) {
++	if (ret && ret != -EBUSY) {
+ 		pm_runtime_get_noresume(dev);
+ 		goto err_of_depopulate;
+ 	}
++	if (ret == -EBUSY)
++		dev_warn(dev, "pm_runtime_put_sync busy, keeping active\n");
+ 
+ 	venus_dbgfs_init(core);
+ 
+@@ -970,6 +974,10 @@ static const struct venus_resources msm8998_res = {
+ 	.vmem_id = VIDC_RESOURCE_NONE,
+ 	.vmem_size = 0,
+ 	.vmem_addr = 0,
++	.cp_start = 0,
++	.cp_size = 0x70800000,
++	.cp_nonpixel_start = 0x1000000,
++	.cp_nonpixel_size = 0x24800000,
+ 	.dma_mask = 0xddc00000 - 1,
+ 	.fwname = "qcom/venus-4.4/venus.mbn",
+ };
