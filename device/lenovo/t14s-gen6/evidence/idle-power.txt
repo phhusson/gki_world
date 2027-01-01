@@ -233,3 +233,24 @@ Pass 10 (pcie-qcom runtime PM + UFS/AOSS check):
       empty, total_idle_time: 0 ms, zero gdsc_poll_status warnings).
     - qcom_aoss exposes write-only controls (ddr_frequency_mhz, prevent_aoss_sleep,
       prevent_cx_collapse, prevent_ddr_collapse) in /sys/kernel/debug/qcom_aoss/.
+
+Pass 11 (fw_devlink.sync_state=timeout — unlock genpd stay_on!):
+  Root cause of stuck-on UFS & USB GDSCs:
+    In Linux 6.18 (drivers/pmdomain/core.c:2367), any GDSC that was on at boot
+    gets genpd->stay_on = true until of_genpd_sync_state() runs on its provider.
+    Because 3d6a000.gmu is child-managed by adreno 3d00000.gpu, 100000.clock-controller
+    (gcc-x1e80100) never fired sync_state() under strict fw_devlink.
+  Fix applied:
+    board.dts: added fw_devlink.sync_state=timeout to bootargs.
+  Verified on live device (at t=13s, gcc/gpucc force sync_state()):
+    - Immediately dropped 11 GDSCs to off-0:
+      gcc_ufs_phy_gdsc, gcc_ufs_mem_phy_gdsc, gcc_usb_0/1/2_phy_gdsc,
+      gcc_usb3_mp_ss0/1_phy_gdsc, gcc_usb30_mp/prim/tert_gdsc, gcc_usb20_prim_gdsc.
+    - Combined with pcie-qcom runtime PM + WiFi/NVMe/UDC unbind (25s blanked):
+      ONLY on domains left on the entire SoC:
+        NCC0_0, NCC1_1, NCC2_2, gcc_pcie_4_phy_gdsc, gcc_pcie_6_phy_gdsc,
+        cx (perf 0), power-domain-system, active CPU/cluster.
+      gcc_pcie_4_gdsc, gcc_pcie_6a_gdsc, gcc_usb30_sec_gdsc ALL reached off-0!
+      apss: Count 350, Accumulated Duration 525352328 (~27.36s in APSS sleep!)
+      cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM: all 0
+      power_now: -3667000 uW
