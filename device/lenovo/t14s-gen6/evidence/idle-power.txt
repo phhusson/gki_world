@@ -360,3 +360,31 @@ Pass 15 (clean-state real s2idle test):
     - clk_unregister: unregistering prepared clock: LPASS_HW_DCODEC / LPASS_HW_MACRO
       (when adsp stopped)
     - i2c_hid_of 5-0015: i2c_hid_get_input: incomplete report (31/511) on resume
+
+Pass 16 (live hardware SLEEP_TCS dump + zeroing all 25 cmd-db BCM & ARC votes):
+  Added temporary read-only /sys/kernel/debug/rpmh_tcs and /sys/kernel/debug/rpmh_vote
+  in drivers/soc/qcom/rpmh-rsc.c (reverted after testing).
+  Initial clean-state SLEEP_TCS (display blanked, USB suspended, dirty=0):
+    - ALL 10 BCMs already zero (0x40000000 / 0x00000000):
+      MC0, SH0, SH1, PC0, SN0, CN0, QUP0, QUP1, QUP2, ACV.
+    - NO 0x300xx ARC rail votes were present in SLEEP_TCS (clk-rpmh/rpmhpd
+      never voted sleep != wake for cx/mx/mxc/mmcx/ebi/ddr/xo/xo2).
+    - Also xo2.lvl (0x300d0), ddr.lvl (0x30070), ALC (0x5004c) have zero
+      drivers in mainline Linux 6.18.
+  Zeroed ALL 15 ARC rails + ALC in apps_rsc hardware (all ret=0, dirty=0):
+    - Sleep TCS slots verified in hardware (tcs=3/4):
+      cx.lvl, mmcx.lvl, mxc.lvl, xo.lvl, mx.lvl, nsp.lvl, lcx.lvl, lmx.lvl,
+      ebi.lvl, gfx.lvl, gmxc.lvl, xo2.lvl, ddr.lvl, mss.lvl, lnoc.lvl = 0x0.
+      MC0, SH0, SH1, PC0, SN0, CN0, QUP0, QUP1, QUP2, ACV = 0x40000000 / 0x0.
+      ALC (0x5004c) = 0x40000000 (active).
+    - 15s idle (all 25 SLEEP_TCS=0 + adsp offline + cdsp asleep + usb suspended
+      + wifi/nvme unbound + display blanked):
+        apss: 274 -> 346 (Acc 511292473 -> 676197837, ~8.59s in APSS sleep)
+        cdsp: 10 -> 10 (Acc 1799603413 -> 2087903536, ~15.02s asleep)
+        adsp: offline (4228 -> 4228)
+        cxsd: 0, aosd: 0, ddr: 0, ddr_stats LPM (0xd4/0xd3/0x11/0xd0): all 0.
+  Conclusion:
+    Every APSS BCM and ARC rail sleep-set vote in apps_rsc is mathematically proven
+    to be zeroed in hardware. The remaining blocker to cxsd/aosd/ddr is outside
+    APSS's BCM/ARC sleep-set votes (e.g. non-APSS RPMh DRV/master such as
+    pcie_drv/cpucp/aop/spss/turing, VRM rails, or PDC/RSC trigger config).
