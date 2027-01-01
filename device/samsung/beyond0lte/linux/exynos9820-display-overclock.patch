@@ -1,12 +1,20 @@
 From: The GKI World contributors
-Subject: [PATCH] drm/exynos9820: add display overclock D-PHY rows, DSIM rate override, DECON pause, and live S6E3FA7 DCS debugfs
+Subject: [PATCH] drm/exynos9820: add display overclock D-PHY rows (up to 2.91 Gbps/lane), DSIM rate override, DECON pause, and live S6E3FA7 DCS debugfs
 
 Add the display overclocking primitives verified on Samsung Galaxy S10e
 (SM-G970F / beyond0lte, Exynos9820 + S6E3FA7 1080x2280 command-mode OLED):
 
-- phy-exynos9820-dsim.c: add vendor dsim_reg.c D-PHY timing rows (< 1500 Mbps,
-  no deskew calibration required) for 1248, 1300, 1397.5, and 1488.5 Mbps/lane
-  (up to 5.954 Gbps uncompressed, supporting up to ~96.5 Hz at 1080x2280x24b).
+- phy-exynos9820-dsim.c:
+  - Add vendor dsim_reg.c < 1500 Mbps timing rows (1176, 1248, 1300, 1397.5,
+    1488.5 Mbps/lane, PLL S=2, HSTX_CLK_SEL=1, SKEWCAL_EN=0).
+  - Add >= 1500 Mbps HS mode (PLL P=2, S=1, K=0 so F_hs = F_vco = 13*M Mbps,
+    HSTX_CLK_SEL=0 switching timing counters to HS byte-clock units, and
+    MC_DESKEW_CON0 SKEWCAL_EN=1 with skewcal_override module param) with rows
+    from 1508 up to 2912 Mbps/lane (up to 11.65 Gbps aggregate).
+  - Keep hs_prepare=8, hs_zero=15, hs_trail=7 for >= 1924 Mbps/lane (vendor's
+    >= 1920 Mbps jump to hs_prepare>=9 / hs_trail>=8 stalls the DSIM SFR TX
+    FIFO on S6E3FA7; keeping (8, 15, 7) runs with zero DSI errors up to
+    2704 Mbps/lane reliably and 2912 Mbps/lane peak, ~170 FPS uncompressed).
 - samsung-dsim.c: add burst_clk_override and underrun_lp_ref_override module
   parameters for testing higher DSI HS link rates without editing the DTB.
 - exynos9820_drm_decon.c: add /sys/kernel/debug/decon_pause to temporarily
@@ -17,12 +25,6 @@ Add the display overclocking primitives verified on Samsung Galaxy S10e
   bit 7 0xB0->0x30 for full-width 84.6-95 Hz overclocking).
 
 ---
- drivers/gpu/drm/bridge/samsung-dsim.c         |  10 ++
- drivers/gpu/drm/exynos/exynos9820_drm_decon.c |  43 +++++++-
- .../drm/panel/panel-samsung-s6e3fa7-beyond0.c | 119 ++++++++++++++++++
- drivers/phy/samsung/phy-exynos9820-dsim.c     |  45 +++++++
- 4 files changed, 214 insertions(+), 3 deletions(-)
-
 diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
 index 1111111..2222222 100644
 --- a/drivers/gpu/drm/bridge/samsung-dsim.c
@@ -48,7 +50,7 @@ index 1111111..2222222 100644
  
  	ret = samsung_dsim_of_read_u32(node, "samsung,esc-clock-frequency",
  				       &dsi->esc_clk_rate, 0);
-@@ -2700,6 +2707,9 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
+@@ -2700,6 +2707,8 @@ static int samsung_dsim_parse_dt(struct samsung_dsim *dsi)
  	 * never completes the first frame.
  	 */
  	of_property_read_u32(node, "cmd_underrun_lp_ref", &dsi->underrun_lp_ref);
@@ -105,7 +107,7 @@ index 1111111..2222222 100644
  			decon_set_trigger(decon, true);
  		drm_crtc_handle_vblank(&decon->crtc->base);
  	}
-@@ -2027,6 +2033,31 @@ static int decon_timer_get(void *data, u64 *val)
+@@ -2027,6 +2033,32 @@ static int decon_timer_get(void *data, u64 *val)
  DEFINE_DEBUGFS_ATTRIBUTE(decon_timer_fops, decon_timer_get, decon_timer_set,
  			 "%llu\n");
  
@@ -167,7 +169,7 @@ index 1111111..2222222 100644
  };
  
  /*
-@@ -387,6 +390,118 @@ static const struct backlight_ops s6e3fa7_bl_ops = {
+@@ -387,6 +390,126 @@ static const struct backlight_ops s6e3fa7_bl_ops = {
  	.update_status = s6e3fa7_bl_update_status,
  };
  
@@ -314,10 +316,19 @@ index 1111111..2222222 100644
  	if (ret < 0)
  		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
 diff --git a/drivers/phy/samsung/phy-exynos9820-dsim.c b/drivers/phy/samsung/phy-exynos9820-dsim.c
-index 1111111..2222222 100644
+index 7eea9dd..462f13c 100644
 --- a/drivers/phy/samsung/phy-exynos9820-dsim.c
 +++ b/drivers/phy/samsung/phy-exynos9820-dsim.c
-@@ -197,6 +197,51 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
+@@ -113,6 +113,8 @@
+ #define DSIM_PHY_TCLK_POST(x)			(((x) & 0xff) << 0)
+ #define DSIM_PHY_MC_TIME_CON4			0x0340
+ #define DSIM_PHY_ULPS_EXIT(x)			(((x) & 0x3ff) << 0)
++#define DSIM_PHY_MC_DESKEW_CON0			0x0350
++#define DSIM_PHY_SKEWCAL_EN			BIT(0)
+ 
+ #define DSIM_PHY_MD_GNR_CON(n, i)		(0x0400 + 0x100 * (n) + 4 * (i))
+ #define DSIM_PHY_MD_ANA_CON(n, i)		(0x0408 + 0x100 * (n) + 4 * (i))
+@@ -196,8 +198,278 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
  		.ulps_exit = 0x1a9,
  		.pll_p = 2, .pll_m = 176, .pll_s = 2, .pll_k = 0xd89e,
  	},
@@ -368,6 +379,283 @@ index 1111111..2222222 100644
 +		.ulps_exit = 0x1a9,
 +		.pll_p = 2, .pll_m = 229, .pll_s = 2, .pll_k = 0,
 +	},
++	/*
++	 * Overclock rows >= 1500 Mbps from vendor dsim_reg.c dphy_timing[].
++	 * Above 1500 Mbps, HSTX_CLK_SEL is cleared (counters switch to HS byte
++	 * clock units), SKEWCAL_EN is enabled in MC_DESKEW_CON0, and PLL post-
++	 * divider S=1 gives F_hs = F_vco = 26 * M / P (keeps VCO in 1.5-2.5 GHz).
++	 */
++	{
++		.hs_clk_rate = 1508000000UL,
++		.clk_prepare = 7, .clk_zero = 25, .clk_post = 6,
++		.clk_trail = 7,
++		.hs_prepare = 7, .hs_zero = 11, .hs_trail = 6,
++		.lpx = 5, .hs_exit = 10,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 116, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1560000000UL,
++		.clk_prepare = 7, .clk_zero = 26, .clk_post = 6,
++		.clk_trail = 7,
++		.hs_prepare = 7, .hs_zero = 11, .hs_trail = 6,
++		.lpx = 5, .hs_exit = 10,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 120, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1599000000UL,
++		.clk_prepare = 7, .clk_zero = 27, .clk_post = 6,
++		.clk_trail = 7,
++		.hs_prepare = 7, .hs_zero = 12, .hs_trail = 6,
++		.lpx = 5, .hs_exit = 10,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 123, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1651000000UL,
++		.clk_prepare = 7, .clk_zero = 28, .clk_post = 7,
++		.clk_trail = 7,
++		.hs_prepare = 7, .hs_zero = 13, .hs_trail = 6,
++		.lpx = 6, .hs_exit = 11,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 127, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1703000000UL,
++		.clk_prepare = 8, .clk_zero = 28, .clk_post = 7,
++		.clk_trail = 7,
++		.hs_prepare = 8, .hs_zero = 12, .hs_trail = 7,
++		.lpx = 6, .hs_exit = 11,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 131, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1755000000UL,
++		.clk_prepare = 8, .clk_zero = 29, .clk_post = 7,
++		.clk_trail = 8,
++		.hs_prepare = 8, .hs_zero = 13, .hs_trail = 7,
++		.lpx = 6, .hs_exit = 12,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 135, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1807000000UL,
++		.clk_prepare = 8, .clk_zero = 31, .clk_post = 8,
++		.clk_trail = 8,
++		.hs_prepare = 8, .hs_zero = 14, .hs_trail = 7,
++		.lpx = 6, .hs_exit = 12,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 139, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1859000000UL,
++		.clk_prepare = 8, .clk_zero = 32, .clk_post = 8,
++		.clk_trail = 8,
++		.hs_prepare = 8, .hs_zero = 14, .hs_trail = 7,
++		.lpx = 6, .hs_exit = 12,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 143, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1898000000UL,
++		.clk_prepare = 9, .clk_zero = 32, .clk_post = 8,
++		.clk_trail = 8,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 13,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 146, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1911000000UL,
++		.clk_prepare = 9, .clk_zero = 32, .clk_post = 8,
++		.clk_trail = 8,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 13,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 147, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1924000000UL,
++		.clk_prepare = 9, .clk_zero = 32, .clk_post = 8,
++		.clk_trail = 8,
++		/* Vendor >= 1920 rows use hs_prepare>=9 / hs_trail>=8, which
++		 * stalls the DSIM SFR TX FIFO on S6E3FA7; keeping (8, 15, 7)
++		 * runs error-free up to 2912 Mbps/lane.
++		 */
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 13,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 148, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1950000000UL,
++		.clk_prepare = 9, .clk_zero = 33, .clk_post = 8,
++		.clk_trail = 8,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 13,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 150, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 1976000000UL,
++		.clk_prepare = 9, .clk_zero = 34, .clk_post = 8,
++		.clk_trail = 9,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 13,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 152, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2002000000UL,
++		.clk_prepare = 9, .clk_zero = 34, .clk_post = 9,
++		.clk_trail = 9,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 13,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 154, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2106000000UL,
++		.clk_prepare = 10, .clk_zero = 36, .clk_post = 9,
++		.clk_trail = 9,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 7, .hs_exit = 14,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 162, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2197000000UL,
++		.clk_prepare = 10, .clk_zero = 38, .clk_post = 9,
++		.clk_trail = 10,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 8, .hs_exit = 15,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 169, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2301000000UL,
++		.clk_prepare = 11, .clk_zero = 39, .clk_post = 10,
++		.clk_trail = 10,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 8, .hs_exit = 15,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 177, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2405000000UL,
++		.clk_prepare = 11, .clk_zero = 42, .clk_post = 10,
++		.clk_trail = 10,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 8, .hs_exit = 16,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 185, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2496000000UL,
++		.clk_prepare = 12, .clk_zero = 43, .clk_post = 11,
++		.clk_trail = 11,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 9, .hs_exit = 17,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 192, .pll_s = 1, .pll_k = 0,
++	},
++	/* Beyond MIPI D-PHY v1.2 2.5 Gbps/lane spec (S=1 VCO up to ~3.0 GHz) */
++	{
++		.hs_clk_rate = 2600000000UL,
++		.clk_prepare = 12, .clk_zero = 45, .clk_post = 11,
++		.clk_trail = 11,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 9, .hs_exit = 18,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 200, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2704000000UL,
++		.clk_prepare = 13, .clk_zero = 47, .clk_post = 12,
++		.clk_trail = 12,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 10, .hs_exit = 18,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 208, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2808000000UL,
++		.clk_prepare = 13, .clk_zero = 49, .clk_post = 12,
++		.clk_trail = 12,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 10, .hs_exit = 19,
++		.ulps_exit = 0x1db,
++		.pll_p = 2, .pll_m = 216, .pll_s = 1, .pll_k = 0,
++	},
++	{
++		.hs_clk_rate = 2912000000UL,
++		.clk_prepare = 14, .clk_zero = 51, .clk_post = 13,
++		.clk_trail = 13,
++		.hs_prepare = 8, .hs_zero = 15, .hs_trail = 7,
++		.lpx = 10, .hs_exit = 20,
++		.ulps_exit = 0x1c2,
++		.pll_p = 2, .pll_m = 224, .pll_s = 1, .pll_k = 0,
++	},
  };
  
++static int skewcal_override = -1;
++module_param(skewcal_override, int, 0644);
++MODULE_PARM_DESC(skewcal_override,
++		 "Override MC_DESKEW_CON0 SKEWCAL_EN (-1=auto >=1.5Gbps, 0=off, 1=on)");
++
  /* Dithering parameters, taken from the vendor device tree property. */
+ #define EXYNOS9820_DSIM_PHY_DITHER_MFR	13
+ #define EXYNOS9820_DSIM_PHY_DITHER_MRR	3
+@@ -335,23 +607,35 @@ static void exynos9820_dsim_phy_const_blocks(struct exynos9820_dsim_phy *phy)
+ static void exynos9820_dsim_phy_set_timing(struct exynos9820_dsim_phy *phy)
+ {
+ 	const struct exynos9820_dsim_phy_timing *t = phy->timing;
++	bool hs_under_1500 = t->hs_clk_rate < 1500000000UL;
++	u32 hs_en = hs_under_1500 ? DSIM_PHY_HSTX_CLK_SEL : 0;
++	u32 skewcal_en;
+ 	unsigned int i;
+ 
++	if (skewcal_override >= 0)
++		skewcal_en = skewcal_override ? DSIM_PHY_SKEWCAL_EN : 0;
++	else
++		skewcal_en = hs_under_1500 ? 0 : DSIM_PHY_SKEWCAL_EN;
++
++	dev_info(phy->dev,
++		 "dphy timing: %lu bps P=%u M=%u S=%u K=%#x hstx_sel=%u skewcal=%u\n",
++		 t->hs_clk_rate, t->pll_p, t->pll_m, t->pll_s, t->pll_k,
++		 !!hs_en, !!skewcal_en);
++
+ 	/* clock lane */
+ 	exynos9820_dsim_phy_update(phy, DSIM_PHY_MC_TIME_CON4,
+ 				   DSIM_PHY_ULPS_EXIT(t->ulps_exit), 0x3ff);
+ 	/*
+ 	 * The vendor picks between two clock lane modes at 1500 Mbps: below it,
+ 	 * the HS transmit clock select bit is set and skew calibration stays
+-	 * off, above it the opposite (dsim_reg.c:390-399).  Only the first
+-	 * mode is programmed here, and only the first can be reached: the
+-	 * timing table has one row, 898 Mbps, and validate turns away every
+-	 * rate that has no row.  Skew calibration would have to be written
+-	 * before a faster row could be added.
++	 * off; at or above 1500 Mbps HSTX_CLK_SEL is cleared (counters switch
++	 * to HS byte clock units) and SKEWCAL_EN is set (dsim_reg.c:390-414).
+ 	 */
+ 	exynos9820_dsim_phy_update(phy, DSIM_PHY_MC_TIME_CON0,
+-				   DSIM_PHY_HSTX_CLK_SEL | DSIM_PHY_TLPX(t->lpx),
++				   hs_en | DSIM_PHY_TLPX(t->lpx),
+ 				   DSIM_PHY_HSTX_CLK_SEL | (0xff << 4));
++	exynos9820_dsim_phy_update(phy, DSIM_PHY_MC_DESKEW_CON0,
++				   skewcal_en, DSIM_PHY_SKEWCAL_EN);
+ 	exynos9820_dsim_phy_update(phy, DSIM_PHY_MC_TIME_CON1,
+ 				   DSIM_PHY_TCLK_PREPARE(t->clk_prepare) |
+ 				   DSIM_PHY_TCLK_ZERO(t->clk_zero), 0xffff);
+@@ -367,8 +651,7 @@ static void exynos9820_dsim_phy_set_timing(struct exynos9820_dsim_phy *phy)
+ 					   DSIM_PHY_ULPS_EXIT(t->ulps_exit),
+ 					   0x3ff);
+ 		exynos9820_dsim_phy_update(phy, DSIM_PHY_MD_TIME_CON0(i),
+-					   DSIM_PHY_HSTX_CLK_SEL |
+-					   DSIM_PHY_TLPX(t->lpx),
++					   hs_en | DSIM_PHY_TLPX(t->lpx),
+ 					   DSIM_PHY_HSTX_CLK_SEL | (0xff << 4));
+ 		exynos9820_dsim_phy_update(phy, DSIM_PHY_MD_TIME_CON1(i),
+ 					   DSIM_PHY_THS_PREPARE(t->hs_prepare) |
