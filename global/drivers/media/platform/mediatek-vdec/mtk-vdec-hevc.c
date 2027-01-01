@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT8163 VDEC: HEVC register programming.
+ * MediaTek VDEC (MT6739/MT8163): HEVC register programming.
  *
  * The decoder has no firmware. For every picture the CPU resets the core,
  * points the bitstream window at the OUTPUT buffer and walks the first
@@ -34,7 +34,7 @@
 #include <linux/string.h>
 #include <media/videobuf2-dma-contig.h>
 
-#include "mt8163-vdec.h"
+#include "mtk-vdec.h"
 
 /* HEVC_VLD bit reader */
 #define HVLD_PEEK		0x00	/* 32-bit window, no shift */
@@ -132,7 +132,7 @@ static s32 poc_diff(s32 cur, s32 ref)
 
 static void hvld_write(struct mvdec_dev *vdev, u32 off, u32 val)
 {
-	mvdec_write(vdev, MVDEC_HEVC_VLD + off, val);
+	mvdec_write(vdev, MVDEC_HEVC_VLD(vdev) + off, val);
 }
 
 static int mvdec_poll(struct mvdec_dev *vdev, u32 off, u32 mask, u32 want,
@@ -149,9 +149,9 @@ static int mvdec_poll(struct mvdec_dev *vdev, u32 off, u32 mask, u32 want,
 static void br_skip(struct mvdec_dev *vdev, unsigned int n)
 {
 	for (; n >= 32; n -= 32)
-		mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_SHIFT(32));
+		mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_SHIFT(32));
 	if (n)
-		mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_SHIFT(n));
+		mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_SHIFT(n));
 }
 
 /* u(n), n = 0..32: peek the window, then shift. */
@@ -161,7 +161,7 @@ static u32 br_u(struct mvdec_dev *vdev, unsigned int n)
 
 	if (!n)
 		return 0;
-	v = mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_PEEK);
+	v = mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_PEEK);
 	if (n < 32)
 		v >>= 32 - n;
 	br_skip(vdev, n);
@@ -170,12 +170,12 @@ static u32 br_u(struct mvdec_dev *vdev, unsigned int n)
 
 static u32 br_ue(struct mvdec_dev *vdev)
 {
-	return mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_UE);
+	return mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_UE);
 }
 
 static s32 br_se(struct mvdec_dev *vdev)
 {
-	return (s32)mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_SE);
+	return (s32)mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_SE);
 }
 
 /* ---- register values derived from the controls ------------------------- */
@@ -544,7 +544,7 @@ static int mvdec_hevc_walk(struct mvdec_hevc_pic *p, struct mvdec_hevc_walk *w)
 		    pps_flag(p, V4L2_HEVC_PPS_FLAG_LISTS_MODIFICATION_PRESENT)) {
 			hvld_write(vdev, 0xcc, reg_cc(p->n));
 			hvld_write(vdev, HVLD_CMD, HVLD_CMD_RPL);
-			ret = mvdec_poll(vdev, MVDEC_HEVC_VLD + HVLD_CMD,
+			ret = mvdec_poll(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_CMD,
 					 HVLD_CMD_RPL, 0, 1500);
 			if (ret)
 				return ret;
@@ -564,7 +564,7 @@ static int mvdec_hevc_walk(struct mvdec_hevc_pic *p, struct mvdec_hevc_walk *w)
 		if ((pps_flag(p, V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED) && st == HEVC_SLICE_P) ||
 		    (pps_flag(p, V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED) && st == HEVC_SLICE_B)) {
 			hvld_write(vdev, HVLD_CMD, HVLD_CMD_PWT);
-			ret = mvdec_poll(vdev, MVDEC_HEVC_VLD + HVLD_CMD,
+			ret = mvdec_poll(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_CMD,
 					 HVLD_CMD_PWT, 0, 1500);
 			if (ret)
 				return ret;
@@ -612,7 +612,7 @@ static int mvdec_hevc_walk(struct mvdec_hevc_pic *p, struct mvdec_hevc_walk *w)
 			br_u(vdev, 8);
 	}
 	/* byte_alignment(): at least one bit, up to the next byte boundary. */
-	n = (mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_STATUS) >> 8) & 7;
+	n = (mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_STATUS) >> 8) & 7;
 	br_skip(vdev, 8 - n);
 	return 0;
 }
@@ -813,26 +813,28 @@ static int mvdec_hevc_check(struct mvdec_ctx *ctx, const struct mvdec_hevc_run *
 
 static void mvdec_hevc_reset(struct mvdec_dev *vdev)
 {
-	/* Exact MT8163 H265_HAL_ResetHW sequence from stock libvcodecdrv.so */
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
-	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
-	mvdec_write(vdev, MVDEC_MISC + 0xc8, 0xfeff);
-	mvdec_write(vdev, MVDEC_MISC + 0xcc, 0x77e30182);
-	mvdec_write(vdev, MVDEC_MISC + 0x178, 0xfffffa60);
-	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(vdev, MVDEC_GCON + 0x18, 1);
-	mvdec_write(vdev, MVDEC_MISC + 0xec, 1);
-	mvdec_write(vdev, MVDEC_MISC + 0x04, 0x10);
+	const struct mvdec_hevc_reset_cfg *cfg = &vdev->soc->hevc;
+
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0x101);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xf4, 0);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0x101);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xc8, cfg->misc_c8);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xcc, cfg->misc_cc);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x178, cfg->misc_178);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x84, 2);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0);
+	if (cfg->gcon_18)
+		mvdec_write(vdev, MVDEC_GCON(vdev) + 0x18, 1);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xec, 1);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x04, cfg->misc_04);
 }
 
 /* Wait for the VLD SRAM: when bit 15 is set, until bit 0 is set. */
 static int mvdec_hevc_sram_wait(struct mvdec_dev *vdev)
 {
-	if (!(mvdec_read(vdev, MVDEC_VLD + VLD_STATUS) & BIT(15)))
+	if (!(mvdec_read(vdev, MVDEC_VLD(vdev) + VLD_STATUS) & BIT(15)))
 		return 0;
-	return mvdec_poll(vdev, MVDEC_VLD + VLD_STATUS, BIT(0), BIT(0), 50000);
+	return mvdec_poll(vdev, MVDEC_VLD(vdev) + VLD_STATUS, BIT(0), BIT(0), 50000);
 }
 
 /*
@@ -847,29 +849,29 @@ static int mvdec_hevc_bitstream(struct mvdec_hevc_pic *p, u32 pa, u32 len)
 	int ret;
 
 	hvld_write(vdev, HVLD_STATUS, 1);	/* HEVC bitstream mode */
-	mvdec_write(vdev, MVDEC_VLD + 0xec, 0x10000000);
-	mvdec_write(vdev, MVDEC_VLD + 0xb4, pa >> 6);	/* VFIFO start */
-	mvdec_write(vdev, MVDEC_VLD + 0xb8, end >> 6);	/* VFIFO end */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xec, 0x10000000);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb4, pa >> 6);	/* VFIFO start */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb8, end >> 6);	/* VFIFO end */
 	ret = mvdec_hevc_sram_wait(vdev);
 	if (ret)
 		return ret;
-	mvdec_write(vdev, MVDEC_VLD + 0xb0, pa);	/* read pointer */
-	mvdec_write(vdev, MVDEC_VLD + 0x110, end & ~0x3f);	/* write pointer */
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x100);
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x100000);	/* initial fetch */
-	ret = mvdec_poll(vdev, MVDEC_VLD + VLD_FETCH_STATUS, BIT(0), BIT(0),
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb0, pa);	/* read pointer */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x110, end & ~0x3f);	/* write pointer */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0x100);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x8c, 0x100000);	/* initial fetch */
+	ret = mvdec_poll(vdev, MVDEC_VLD(vdev) + VLD_FETCH_STATUS, BIT(0), BIT(0),
 			 50000);
 	dev_dbg(vdev->dev,
 		"hevc fetch: vld f4=%08x e8=%08x b0=%08x 110=%08x ec=%08x ret=%d\n",
-		readl(vdev->base + MVDEC_VLD + 0xf4),
-		readl(vdev->base + MVDEC_VLD + VLD_FETCH_STATUS),
-		readl(vdev->base + MVDEC_VLD + 0xb0),
-		readl(vdev->base + MVDEC_VLD + 0x110),
-		readl(vdev->base + MVDEC_VLD + 0xec), ret);
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xf4),
+		readl(vdev->base + MVDEC_VLD(vdev) + VLD_FETCH_STATUS),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xb0),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0x110),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xec), ret);
 	if (ret)
 		return ret;
-	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x800000);	/* load the shifter */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x8c, 0x800000);	/* load the shifter */
 
 	/*
 	 * The shifter loads from a 16-byte boundary: drop the bytes before
@@ -877,17 +879,17 @@ static int mvdec_hevc_bitstream(struct mvdec_hevc_pic *p, u32 pa, u32 len)
 	 * HEVC_VLD+0x84[27:24] here, and every traced buffer was aligned.
 	 */
 	for (i = 0; i < (pa & 0xf); i++)
-		mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_SHIFT(8));
+		mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_SHIFT(8));
 
 	/* 4-byte (00 00 00 01) or 3-byte (00 00 01) start code at offset 0. */
-	win = mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_PEEK);
+	win = mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_PEEK);
 	if (win == 0x00000001)
 		br_skip(vdev, 8);
 	else if (win >> 8 != 0x000001)
 		return -EINVAL;
 	br_skip(vdev, 8);
 	/* Check the NAL header against the controls before the walk. */
-	win = mvdec_read(vdev, MVDEC_HEVC_VLD + HVLD_PEEK);
+	win = mvdec_read(vdev, MVDEC_HEVC_VLD(vdev) + HVLD_PEEK);
 	if (((win >> 9) & 0x3f) != p->sl->nal_unit_type)
 		return -EINVAL;
 	br_skip(vdev, 32);
@@ -904,22 +906,22 @@ static void mvdec_hevc_write_refs(struct mvdec_hevc_pic *p, u32 len)
 	u32 word;
 	bool nobwd;
 
-	mvdec_write(vdev, MVDEC_MC + 0xa60, 0);		/* no UFO */
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0xa60, 0);		/* no UFO */
 
 	/* Error-concealment preset: every list entry on the EC picture. */
 	for (i = 0; i < HEVC_MAX_REFS; i++) {
-		mvdec_write(vdev, MVDEC_MC + 0x4dc + 4 * i, p->ec.y);
-		mvdec_write(vdev, MVDEC_MC + 0x45c + 4 * i, p->ec.y);
-		mvdec_write(vdev, MVDEC_MC + 0xbe0 + 4 * i, p->ec.c);
-		mvdec_write(vdev, MVDEC_MC + 0xc60 + 4 * i, p->ec.c);
-		mvdec_write(vdev, MVDEC_MV + 4 * i, p->ec.mv >> 4);
-		mvdec_write(vdev, MVDEC_MV + 0x40 + 4 * i, p->ec.mv >> 4);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x4dc + 4 * i, p->ec.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x45c + 4 * i, p->ec.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xbe0 + 4 * i, p->ec.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xc60 + 4 * i, p->ec.c);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 4 * i, p->ec.mv >> 4);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x40 + 4 * i, p->ec.mv >> 4);
 	}
 	hvld_write(vdev, 0xe0, 0xfffefffb);	/* error enable mask */
 	/* Probably the data end for error detection; vendor-derived +6. */
 	hvld_write(vdev, 0xd0, len + 6);
 	hvld_write(vdev, 0xd4, 0x04011d01);
-	mvdec_write(vdev, MVDEC_PP + 0x40,
+	mvdec_write(vdev, MVDEC_PP(vdev) + 0x40,
 		    pps_flag(p, V4L2_HEVC_PPS_FLAG_TILES_ENABLED) ?
 		    0x80004011 : 0x7011);
 
@@ -931,7 +933,7 @@ static void mvdec_hevc_write_refs(struct mvdec_hevc_pic *p, u32 len)
 			best = i;
 		}
 	}
-	mvdec_write(vdev, MVDEC_MV + 0x210, best << 4);
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x210, best << 4);
 
 	/* 1 when no active reference follows the current picture. */
 	if (sl->slice_type != HEVC_SLICE_I)
@@ -943,13 +945,13 @@ static void mvdec_hevc_write_refs(struct mvdec_hevc_pic *p, u32 len)
 		nobwd = p->l0[i].poc <= poc;
 	for (i = 0; nobwd && i < min_t(unsigned int, nl1, HEVC_MAX_REFS); i++)
 		nobwd = p->l1[i].poc <= poc;
-	mvdec_write(vdev, MVDEC_MV + 0x320, nobwd);
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x320, nobwd);
 
 	if (p->n) {
 		word = 0;
 		for (i = 0; i < HEVC_MAX_REFS; i++)
 			word |= (u32)p->l0[i].lt << i | (u32)p->l1[i].lt << (16 + i);
-		mvdec_write(vdev, MVDEC_MV + 0x324, word);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x324, word);
 	}
 	/* Long-term DPB slots, four per word (untested). */
 	for (i = 0; i < p->num_lt_slots; i += 4) {
@@ -958,31 +960,31 @@ static void mvdec_hevc_write_refs(struct mvdec_hevc_pic *p, u32 len)
 		word = 0;
 		for (j = 0; j < 4 && i + j < p->num_lt_slots; j++)
 			word |= ((p->lt_slots[i + j] + 1) & 0x1f) << (8 * j);
-		mvdec_write(vdev, MVDEC_MV + 0x328 + i, word);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x328 + i, word);
 	}
 	if (p->n) {
 		for (i = 0; i < HEVC_MAX_REFS; i++)
-			mvdec_write(vdev, MVDEC_MV + 0x338 + 4 * i,
+			mvdec_write(vdev, MVDEC_MV(vdev) + 0x338 + 4 * i,
 				    ((p->l0[i].slot + 1) & 0x1f) << 8 |
 				    ((u32)poc_diff(poc, p->l0[i].poc) & 0xff));
 		for (i = 0; i < HEVC_MAX_REFS; i++)
-			mvdec_write(vdev, MVDEC_MV + 0x378 + 4 * i,
+			mvdec_write(vdev, MVDEC_MV(vdev) + 0x378 + 4 * i,
 				    ((p->l1[i].slot + 1) & 0x1f) << 8 |
 				    ((u32)poc_diff(poc, p->l1[i].poc) & 0xff));
 	}
-	mvdec_write(vdev, MVDEC_MV + 0x20c, p->cur.mv >> 4);
-	mvdec_write(vdev, MVDEC_MC + 0xb5c, 1);
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x20c, p->cur.mv >> 4);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0xb5c, 1);
 	if (!p->n)
 		return;
 	for (i = 0; i < HEVC_MAX_REFS; i++) {
-		mvdec_write(vdev, MVDEC_MV + 4 * i, p->l0[i].mv >> 4);
-		mvdec_write(vdev, MVDEC_MC + 0x45c + 4 * i, p->l0[i].y);
-		mvdec_write(vdev, MVDEC_MC + 0xbe0 + 4 * i, p->l0[i].c);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 4 * i, p->l0[i].mv >> 4);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x45c + 4 * i, p->l0[i].y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xbe0 + 4 * i, p->l0[i].c);
 	}
 	for (i = 0; i < HEVC_MAX_REFS; i++) {
-		mvdec_write(vdev, MVDEC_MV + 0x40 + 4 * i, p->l1[i].mv >> 4);
-		mvdec_write(vdev, MVDEC_MC + 0x4dc + 4 * i, p->l1[i].y);
-		mvdec_write(vdev, MVDEC_MC + 0xc60 + 4 * i, p->l1[i].c);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x40 + 4 * i, p->l1[i].mv >> 4);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x4dc + 4 * i, p->l1[i].y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xc60 + 4 * i, p->l1[i].c);
 	}
 }
 
@@ -991,22 +993,22 @@ static void mvdec_hevc_write_output(struct mvdec_hevc_pic *p, u32 pitch)
 	struct mvdec_dev *vdev = p->vdev;
 	u32 wpix = p->wc * p->ctb, hpix = p->hc * p->ctb;
 
-	mvdec_write(vdev, MVDEC_MC + 0xaf8,
-		    mvdec_read(vdev, MVDEC_MC + 0xaf8) | BIT(8));
-	mvdec_write(vdev, MVDEC_MC + 0x208, p->w);
-	mvdec_write(vdev, MVDEC_MC + 0x20c, p->h);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0xaf8,
+		    mvdec_read(vdev, MVDEC_MC(vdev) + 0xaf8) | BIT(8));
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x208, p->w);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x20c, p->h);
 	/* The vendor writes its fixed-buffer pitch first; it is the same. */
-	mvdec_write(vdev, MVDEC_MC + 0x980, pitch >> 4);
-	mvdec_write(vdev, MVDEC_MC + 0x980, pitch >> 4);
-	mvdec_write(vdev, MVDEC_MC + 0x934, p->cur.c - p->cur.y);
-	mvdec_write(vdev, MVDEC_MC + 0x220, 1);
-	mvdec_write(vdev, MVDEC_MC + 0x224, p->cur.y >> 9);
-	mvdec_write(vdev, MVDEC_MC + 0x228, p->cur.c >> 8);
-	mvdec_write(vdev, MVDEC_MC + 0x22c, wpix >> 4);
-	mvdec_write(vdev, MVDEC_MC + 0x238, p->sps->chroma_format_idc ? 3 : 2);
-	mvdec_write(vdev, MVDEC_MC + 0x250, 1);
-	mvdec_write(vdev, MVDEC_MC + 0x260, (wpix >> 4) - 1);
-	mvdec_write(vdev, MVDEC_MC + 0x264, (hpix >> 4) - 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x980, pitch >> 4);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x980, pitch >> 4);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x934, p->cur.c - p->cur.y);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x220, 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x224, p->cur.y >> 9);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x228, p->cur.c >> 8);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x22c, wpix >> 4);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x238, p->sps->chroma_format_idc ? 3 : 2);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x250, 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x260, (wpix >> 4) - 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x264, (hpix >> 4) - 1);
 	/* 10-bit output (MC+0xCEC, PP+0xB8C/0xB90) is rejected earlier. */
 }
 
@@ -1018,8 +1020,8 @@ static u32 sl_word(const u8 *r, unsigned int stride, unsigned int i)
 
 static void sl_pair(struct mvdec_dev *vdev, unsigned int *idx, u32 word)
 {
-	mvdec_write(vdev, MVDEC_VLD + 0x260, (*idx)++);
-	mvdec_write(vdev, MVDEC_VLD + 0x264, word);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x260, (*idx)++);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x264, word);
 }
 
 /* 8x8 base matrices: each column of the top half, then of the bottom half. */
@@ -1048,23 +1050,23 @@ static void mvdec_hevc_write_scaling(struct mvdec_hevc_pic *p,
 	unsigned int i, j, idx = 0;
 	const u8 *dc16, *dc32;
 
-	mvdec_write(vdev, MVDEC_PP + 0x630, en);
+	mvdec_write(vdev, MVDEC_PP(vdev) + 0x630, en);
 	if (!en)
 		return;
 	dc16 = m->scaling_list_dc_coef_16x16;
 	dc32 = m->scaling_list_dc_coef_32x32;
-	mvdec_write(vdev, MVDEC_PP + 0x634,
+	mvdec_write(vdev, MVDEC_PP(vdev) + 0x634,
 		    dc16[0] | dc16[1] << 8 | dc16[2] << 16 | (u32)dc16[3] << 24);
-	mvdec_write(vdev, MVDEC_PP + 0x638,
+	mvdec_write(vdev, MVDEC_PP(vdev) + 0x638,
 		    dc16[4] | dc16[5] << 8 | dc32[0] << 16 | (u32)dc32[1] << 24);
-	mvdec_write(vdev, MVDEC_PP + 0x504, 1);	/* open the SRAM */
+	mvdec_write(vdev, MVDEC_PP(vdev) + 0x504, 1);	/* open the SRAM */
 	for (j = 0; j < 6; j++)
 		for (i = 0; i < 4; i++)
 			sl_pair(vdev, &idx, sl_word(m->scaling_list_4x4[j], 4, i));
 	sl_write_8x8(vdev, &idx, m->scaling_list_8x8, 6);
 	sl_write_8x8(vdev, &idx, m->scaling_list_16x16, 6);
 	sl_write_8x8(vdev, &idx, m->scaling_list_32x32, 2);
-	mvdec_write(vdev, MVDEC_PP + 0x504, 0);
+	mvdec_write(vdev, MVDEC_PP(vdev) + 0x504, 0);
 }
 
 static void mvdec_hevc_write_params(struct mvdec_hevc_pic *p, u32 c8)
@@ -1081,12 +1083,12 @@ static void mvdec_hevc_write_params(struct mvdec_hevc_pic *p, u32 c8)
 	hvld_write(vdev, 0xc8, c8);
 	hvld_write(vdev, 0xcc, reg_cc(p->n));
 	hvld_write(vdev, 0xf4, 0xffff0015 | p->sl->nal_unit_type << 8);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x68,
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x68,
 		    ((p->hc - 1) & 0xfff) << 16 | ((p->wc - 1) & 0xfff));
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x70, p->w | p->h << 16);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x94,
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x70, p->w | p->h << 16);
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x94,
 		    (p->wc & 0xfff) | (p->hc & 0xfff) << 16);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x100,
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x100,
 		    (p->sps->bit_depth_luma_minus8 & 0xf) |
 		    (p->sps->bit_depth_chroma_minus8 & 0xf) << 4);
 	hvld_write(vdev, 0xa0, reg_a0(p));
@@ -1159,6 +1161,9 @@ int mvdec_hevc_run(struct mvdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	mvdec_hevc_choose_ec(ctx, p);
 
 	ret = mvdec_hevc_sram_wait(vdev);
+	if (ret)
+		goto out;
+	ret = mvdec_lockhw(vdev);
 	if (ret)
 		goto out;
 	mvdec_hevc_reset(vdev);

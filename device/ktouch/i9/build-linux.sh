@@ -58,6 +58,21 @@ for patch in "$ROOT"/global/harness/linux/patches/00*.patch; do
 	fi
 done
 
+mkdir -p "$KERNEL/drivers/media/platform/mediatek/mediatek-vdec"
+cp "$ROOT/global/drivers/media/platform/mediatek-vdec"/mtk-vdec*.c \
+   "$ROOT/global/drivers/media/platform/mediatek-vdec/mtk-vdec.h" \
+   "$ROOT/global/drivers/media/platform/mediatek-vdec/Kconfig" \
+   "$ROOT/global/drivers/media/platform/mediatek-vdec/Makefile" \
+   "$KERNEL/drivers/media/platform/mediatek/mediatek-vdec/"
+if ! grep -q 'mediatek-vdec/Kconfig' "$KERNEL/drivers/media/platform/mediatek/Kconfig"; then
+	echo 'source "drivers/media/platform/mediatek/mediatek-vdec/Kconfig"' \
+		>> "$KERNEL/drivers/media/platform/mediatek/Kconfig"
+fi
+if ! grep -q mediatek-vdec "$KERNEL/drivers/media/platform/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_VIDEO_MEDIATEK_VDEC) += mediatek-vdec/' \
+		>> "$KERNEL/drivers/media/platform/mediatek/Makefile"
+fi
+
 $KBUILD defconfig
 "$KERNEL/scripts/kconfig/merge_config.sh" -m -O "$KERNEL" \
 	"$KERNEL/.config" \

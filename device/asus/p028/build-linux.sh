@@ -53,30 +53,20 @@ else
 		"$KERNEL/drivers/soc/mediatek/Makefile"
 fi
 
-mkdir -p "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec"
-cp "$ROOT/soc/mediatek/mt8163/vdec"/mt8163-vdec*.c \
-   "$ROOT/soc/mediatek/mt8163/vdec/mt8163-vdec.h" \
-   "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec/"
-cat > "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec/Makefile" <<'EOF'
-# SPDX-License-Identifier: GPL-2.0-only
-mt8163-vdec-y := mt8163-vdec-core.o mt8163-vdec-h264.o mt8163-vdec-hevc.o
-obj-$(CONFIG_VIDEO_MT8163_VDEC) += mt8163-vdec.o
-EOF
-if ! grep -q VIDEO_MT8163_VDEC "$KERNEL/drivers/media/platform/mediatek/Kconfig"; then
-	cat >> "$KERNEL/drivers/media/platform/mediatek/Kconfig" <<'EOF'
-
-config VIDEO_MT8163_VDEC
-	bool "MediaTek MT8163 V4L2 stateless video decoder"
-	depends on ARCH_MEDIATEK && VIDEO_DEV
-	select MEDIA_CONTROLLER
-	select MEDIA_CONTROLLER_REQUEST_API
-	select V4L2_MEM2MEM_DEV
-	select V4L2_H264
-	select VIDEOBUF2_DMA_CONTIG
-EOF
+rm -rf "$KERNEL/drivers/media/platform/mediatek/mt8163-vdec"
+sed -i '/mt8163-vdec/d' "$KERNEL/drivers/media/platform/mediatek/Makefile"
+mkdir -p "$KERNEL/drivers/media/platform/mediatek/mediatek-vdec"
+cp "$ROOT/global/drivers/media/platform/mediatek-vdec"/mtk-vdec*.c \
+   "$ROOT/global/drivers/media/platform/mediatek-vdec/mtk-vdec.h" \
+   "$ROOT/global/drivers/media/platform/mediatek-vdec/Kconfig" \
+   "$ROOT/global/drivers/media/platform/mediatek-vdec/Makefile" \
+   "$KERNEL/drivers/media/platform/mediatek/mediatek-vdec/"
+if ! grep -q 'mediatek-vdec/Kconfig' "$KERNEL/drivers/media/platform/mediatek/Kconfig"; then
+	echo 'source "drivers/media/platform/mediatek/mediatek-vdec/Kconfig"' \
+		>> "$KERNEL/drivers/media/platform/mediatek/Kconfig"
 fi
-if ! grep -q mt8163-vdec "$KERNEL/drivers/media/platform/mediatek/Makefile"; then
-	echo 'obj-$(CONFIG_VIDEO_MT8163_VDEC) += mt8163-vdec/' \
+if ! grep -q mediatek-vdec "$KERNEL/drivers/media/platform/mediatek/Makefile"; then
+	echo 'obj-$(CONFIG_VIDEO_MEDIATEK_VDEC) += mediatek-vdec/' \
 		>> "$KERNEL/drivers/media/platform/mediatek/Makefile"
 fi
 

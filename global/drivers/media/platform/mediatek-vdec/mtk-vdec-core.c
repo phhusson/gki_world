@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT8163 video decoder (VDEC), V4L2 stateless prototype.
+ * MediaTek registerless video decoder (VDEC), V4L2 stateless driver.
  *
  * The VDEC has no firmware: the CPU programs its registers for every
  * picture. This driver exposes it as a stateless memory-to-memory decoder
- * (H.264 or HEVC slices in, MM21 frames out).  The decoder fetches directly
- * from contiguous DMA buffers through LARB1 (physical passthrough).
+ * (H.264 or HEVC slices in, MM21 frames out) for MediaTek MT6739 and MT8163.
  */
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/iommu.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -21,7 +22,124 @@
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
 
-#include "mt8163-vdec.h"
+#include "mtk-vdec.h"
+
+/* ---- SoC tables ------------------------------------------------------- */
+
+static const char *const mt8163_clk_names[] = {
+	"smi_common", "vdec", "larb",
+};
+
+static const struct mvdec_soc_data mt8163_vdec_data = {
+	.card		= "MT8163 VDEC",
+	.win_base	= 0x16000000,
+	.win_size	= 0x30000,
+	.larb_base	= 0x16010000,
+	.off_gcon	= 0x00000,
+	.off_misc	= 0x20000,
+	.off_vld	= 0x21000,
+	.off_vld_top	= 0x21800,
+	.off_mc		= 0x22000,
+	.off_avc_vld	= 0x23000,
+	.off_mv		= 0x24000,
+	.off_pp		= 0x25000,
+	.off_hevc_vld	= 0x28000,
+	.max_rate	= 500000000UL,
+	.clk_names	= mt8163_clk_names,
+	.num_clks	= ARRAY_SIZE(mt8163_clk_names),
+	.has_vcodec_sel	= false,
+	.has_mt6739_smi	= false,
+	/* Exact MT8163 (VAL_CHIP_NAME_MT8163 = 19) reset masks from libvcodecdrv.so */
+	.h264 = {
+		.misc_c8	= 0x1f7,
+		.misc_cc	= 0x53e20180,
+		.misc_178	= 0x60,
+		.misc_04	= 0x10,
+		.misc_160	= 0x65ff10,
+		.avld_280	= 0xbfdfb2f7,
+		.gcon_reset	= true,
+		.gcon_18	= true,
+		.vld_ec_bit28	= false,
+	},
+	.hevc = {
+		.misc_c8	= 0xfeff,
+		.misc_cc	= 0x77e30182,
+		.misc_178	= 0xfffffa60,
+		.misc_04	= 0x10,
+		.gcon_18	= true,
+	},
+};
+
+static const char *const mt6739_clk_names[] = {
+	"vdec", "venc", "larb", "jpgenc",
+};
+
+static const struct mvdec_soc_data mt6739_vdec_data = {
+	.card		= "MT6739 VDEC",
+	.win_base	= 0x17000000,
+	.win_size	= 0x50000,
+	.larb_base	= 0x17010000,
+	.off_gcon	= 0x00000,
+	.off_vld	= 0x40000,
+	.off_vld_top	= 0x40800,
+	.off_mc		= 0x41000,
+	.off_avc_vld	= 0x42000,
+	.off_mv		= 0x43000,
+	.off_pp		= 0x44000,
+	.off_misc	= 0x45000,
+	.off_hevc_vld	= 0x48000,
+	.max_rate	= 338000000UL,
+	.clk_names	= mt6739_clk_names,
+	.num_clks	= ARRAY_SIZE(mt6739_clk_names),
+	.has_vcodec_sel	= true,
+	.has_mt6739_smi	= true,
+	.h264 = {
+		.misc_c8	= 0x1f7,
+		.misc_cc	= 0x53e30180,
+		.misc_178	= 0xffffffe1,
+		.misc_04	= 0x10,
+		.misc_160	= 0x65ff10,
+		.post_reset_us	= 1000,
+		.gcon_reset	= false,
+		.gcon_18	= false,
+		.vld_ec_bit28	= true,
+	},
+	.hevc = {
+		.misc_c8	= 0xff,
+		.misc_cc	= 0x77e30180,
+		.misc_178	= 0x60,
+		.misc_04	= 0x100,
+		.gcon_18	= false,
+	},
+};
+
+/* ---- shared HW helpers ------------------------------------------------ */
+
+/*
+ * Vendor VCODEC_LOCKHW for MT6739: route the shared VDEC/VENC/JPEG codec mux
+ * to the decoder before touching the decode engine.
+ */
+int mvdec_lockhw(struct mvdec_dev *vdev)
+{
+	u32 val, sel;
+	int ret;
+
+	if (!vdev->soc->has_vcodec_sel)
+		return 0;
+
+	sel = mvdec_read(vdev, MVDEC_GCON(vdev) + 0x20);
+	if (sel == 0) {
+		mvdec_write(vdev, MVDEC_GCON(vdev) + 0x20, 0x2);
+		ret = readl_poll_timeout_atomic(vdev->base + MVDEC_GCON(vdev) + 0x20,
+						val, (val & 0x2) == 0x2,
+						1, 10000);
+		if (ret)
+			return ret;
+	}
+	/* Vendor writes 1 here for every decoder (0 for the encoders). */
+	mvdec_write(vdev, MVDEC_GCON(vdev) + 0x10, 1);
+	return 0;
+}
 
 /* ---- formats ---------------------------------------------------------- */
 
@@ -77,8 +195,10 @@ static void mvdec_fill_src(struct v4l2_pix_format_mplane *pix)
 static int mvdec_querycap(struct file *file, void *priv,
 			  struct v4l2_capability *cap)
 {
+	struct mvdec_dev *vdev = video_drvdata(file);
+
 	strscpy(cap->driver, MVDEC_NAME, sizeof(cap->driver));
-	strscpy(cap->card, "MT8163 VDEC", sizeof(cap->card));
+	strscpy(cap->card, vdev->soc->card, sizeof(cap->card));
 	strscpy(cap->bus_info, "platform:" MVDEC_NAME, sizeof(cap->bus_info));
 	return 0;
 }
@@ -481,6 +601,81 @@ static int mvdec_queue_init(void *priv, struct vb2_queue *src_vq,
 
 /* ---- running a job ---------------------------------------------------- */
 
+static const u32 mt6739_larb1_vc[11] = { 3, 1, 2, 1, 1, 3, 2, 1, 1, 1, 5 };
+
+/* Vendor smi_configuration_mt6739: common init + profile. */
+static const struct { u32 off, val; } mt6739_smi_common_init[] = {
+	{ 0x100, 0xb }, { 0x220, 0x0 },
+	{ 0x228, 0x6186186 }, { 0x22c, 0x6186 },
+	{ 0x308, 0x6186186 }, { 0x30c, 0x6186 },
+	{ 0x310, 0x6186186 }, { 0x314, 0x6186 },
+	{ 0x318, 0x6186186 }, { 0x31c, 0x6186 },
+	{ 0x320, 0x6186186 }, { 0x324, 0x6186 },
+	{ 0x300, 0x4f1 }, { 0x444, 0x1 },
+	{ 0x104, 0x12f6 }, { 0x108, 0x1000 }, { 0x10c, 0x1000 },
+};
+
+static void mvdec_prepare_smi(struct mvdec_dev *vdev)
+{
+	unsigned int i;
+
+	if (vdev->soc->has_mt6739_smi) {
+		bool mapped = device_iommu_mapped(vdev->dev);
+
+		usleep_range(2000, 3000);
+		for (i = 0; i < 11; i++) {
+			u32 v = readl(vdev->larb + 0x380 + 4 * i);
+
+			if (mapped)
+				v |= BIT(0);
+			else
+				v &= ~BIT(0);
+			writel(v, vdev->larb + 0x380 + 4 * i);
+		}
+		writel(0x1, vdev->larb + 0x40);
+		for (i = 0; i < ARRAY_SIZE(mt6739_larb1_vc); i++)
+			writel(mt6739_larb1_vc[i], vdev->larb + 0x200 + 4 * i);
+		for (i = 0; i < ARRAY_SIZE(mt6739_smi_common_init); i++)
+			writel(mt6739_smi_common_init[i].val,
+			       vdev->smi_common + mt6739_smi_common_init[i].off);
+		for (i = 0; i < 32; i++)
+			writel(0, vdev->smi_common + 0xf80 + 4 * i);
+		/* Enable SMI-common gate and both GALS bridges in MMSYS. */
+		writel(BIT(0) | BIT(2) | BIT(3), vdev->mmsys + 0x104);
+		wmb();
+		return;
+	}
+
+	/* MT8163: physical CMA DMA passthrough on LARB1 (no M4U translation). */
+	writel(0, vdev->larb + MVDEC_LARB_MMU_EN_8173);
+	writel(0, vdev->larb + MVDEC_LARB_MMU_EN_8167);
+	wmb();
+}
+
+static int mvdec_clks_enable(struct mvdec_dev *vdev)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < vdev->soc->num_clks; i++) {
+		ret = clk_prepare_enable(vdev->clks[i]);
+		if (ret) {
+			while (i--)
+				clk_disable_unprepare(vdev->clks[i]);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static void mvdec_clks_disable(struct mvdec_dev *vdev)
+{
+	unsigned int i = vdev->soc->num_clks;
+
+	while (i--)
+		clk_disable_unprepare(vdev->clks[i]);
+}
+
 static void mvdec_job_done(struct mvdec_dev *vdev, enum vb2_buffer_state state)
 {
 	struct mvdec_ctx *ctx = vdev->running;
@@ -489,9 +684,7 @@ static void mvdec_job_done(struct mvdec_dev *vdev, enum vb2_buffer_state state)
 		return;
 	dev_dbg(vdev->dev, "VDEC job done state %d\n", state);
 	vdev->running = NULL;
-	clk_disable_unprepare(vdev->smi_clk);
-	clk_disable_unprepare(vdev->larb_clk);
-	clk_disable_unprepare(vdev->vdec_clk);
+	mvdec_clks_disable(vdev);
 	pm_runtime_put_autosuspend(vdev->dev);
 	v4l2_m2m_buf_done_and_job_finish(vdev->m2m_dev, ctx->fh.m2m_ctx, state);
 }
@@ -535,20 +728,11 @@ static void mvdec_device_run(void *priv)
 	ret = pm_runtime_resume_and_get(vdev->dev);
 	if (ret)
 		goto err_request;
-	ret = clk_prepare_enable(vdev->smi_clk);
+	ret = mvdec_clks_enable(vdev);
 	if (ret)
 		goto err_pm;
-	ret = clk_prepare_enable(vdev->vdec_clk);
-	if (ret)
-		goto err_smi;
-	ret = clk_prepare_enable(vdev->larb_clk);
-	if (ret)
-		goto err_vdec;
 
-	/* Physical CMA DMA passthrough on LARB1 (no M4U translation) */
-	writel(0, vdev->larb + MVDEC_LARB_MMU_EN_8173);
-	writel(0, vdev->larb + MVDEC_LARB_MMU_EN_8167);
-	wmb();
+	mvdec_prepare_smi(vdev);
 
 	vdev->running = ctx;
 	if (h264)
@@ -565,10 +749,6 @@ static void mvdec_device_run(void *priv)
 			      msecs_to_jiffies(MVDEC_TIMEOUT_MS));
 	return;
 
-err_vdec:
-	clk_disable_unprepare(vdev->vdec_clk);
-err_smi:
-	clk_disable_unprepare(vdev->smi_clk);
 err_pm:
 	pm_runtime_put_autosuspend(vdev->dev);
 err_request:
@@ -580,7 +760,7 @@ err_request:
 static irqreturn_t mvdec_irq(int irq, void *data)
 {
 	struct mvdec_dev *vdev = data;
-	u32 cfg = MVDEC_MISC + MVDEC_MISC_IRQ_CFG;
+	u32 cfg = MVDEC_MISC(vdev) + MVDEC_MISC_IRQ_CFG;
 
 	dev_dbg(vdev->dev, "VDEC irq status %08x\n", mvdec_read(vdev, cfg));
 	/* The CPU clears the decoder interrupt through MISC+0xA4. */
@@ -592,11 +772,10 @@ static irqreturn_t mvdec_irq(int irq, void *data)
 static irqreturn_t mvdec_irq_thread(int irq, void *data)
 {
 	struct mvdec_dev *vdev = data;
-	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
 
 	if (!cancel_delayed_work(&vdev->watchdog))
 		return IRQ_HANDLED;
-	mvdec_job_done(vdev, state);
+	mvdec_job_done(vdev, VB2_BUF_STATE_DONE);
 	return IRQ_HANDLED;
 }
 
@@ -701,32 +880,44 @@ static const struct media_device_ops mvdec_media_ops = {
 static int mvdec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct mvdec_soc_data *soc = of_device_get_match_data(dev);
 	struct mvdec_dev *vdev;
 	unsigned long rate;
+	unsigned int i;
 	int ret;
+
+	if (!soc)
+		return -ENODEV;
 
 	vdev = devm_kzalloc(dev, sizeof(*vdev), GFP_KERNEL);
 	if (!vdev)
 		return -ENOMEM;
 	vdev->dev = dev;
+	vdev->soc = soc;
 	mutex_init(&vdev->lock);
 	INIT_DELAYED_WORK(&vdev->watchdog, mvdec_watchdog);
 
-	vdev->base = devm_ioremap(dev, MVDEC_WIN_BASE, MVDEC_WIN_SIZE);
-	vdev->larb = devm_ioremap(dev, MVDEC_LARB1_BASE, SZ_4K);
+	vdev->base = devm_ioremap(dev, soc->win_base, soc->win_size);
+	vdev->larb = devm_ioremap(dev, soc->larb_base, SZ_4K);
 	if (!vdev->base || !vdev->larb)
 		return -ENOMEM;
-	vdev->vdec_clk = devm_clk_get(dev, "vdec");
-	if (IS_ERR(vdev->vdec_clk))
-		return PTR_ERR(vdev->vdec_clk);
-	vdev->larb_clk = devm_clk_get(dev, "larb");
-	if (IS_ERR(vdev->larb_clk))
-		return PTR_ERR(vdev->larb_clk);
-	vdev->smi_clk = devm_clk_get(dev, "smi_common");
-	if (IS_ERR(vdev->smi_clk))
-		return PTR_ERR(vdev->smi_clk);
+	if (soc->has_mt6739_smi) {
+		vdev->mmsys = devm_ioremap(dev, 0x14000000, SZ_4K);
+		vdev->smi_common = devm_ioremap(dev, 0x14002000, SZ_4K);
+		if (!vdev->mmsys || !vdev->smi_common)
+			return -ENOMEM;
+	}
+	for (i = 0; i < soc->num_clks; i++) {
+		vdev->clks[i] = devm_clk_get(dev, soc->clk_names[i]);
+		if (IS_ERR(vdev->clks[i]))
+			return PTR_ERR(vdev->clks[i]);
+		if (!strcmp(soc->clk_names[i], "vdec"))
+			vdev->vdec_clk = vdev->clks[i];
+	}
+	if (!vdev->vdec_clk)
+		return -EINVAL;
 	rate = clk_get_rate(vdev->vdec_clk);
-	if (!rate || rate > MVDEC_MAX_RATE)
+	if (!rate || rate > soc->max_rate)
 		return dev_err_probe(dev, -ERANGE, "vdec clock %lu Hz\n", rate);
 	vdev->irq = platform_get_irq(pdev, 0);
 	if (vdev->irq < 0)
@@ -786,8 +977,8 @@ static int mvdec_probe(struct platform_device *pdev)
 		goto err_mc;
 
 	platform_set_drvdata(pdev, vdev);
-	dev_info(dev, "registered as /dev/video%d, vdec clock %lu Hz\n",
-		 vdev->vfd.num, rate);
+	dev_info(dev, "%s registered as /dev/video%d, vdec clock %lu Hz\n",
+		 soc->card, vdev->vfd.num, rate);
 	return 0;
 
 err_mc:
@@ -815,7 +1006,8 @@ static void mvdec_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id mvdec_of_match[] = {
-	{ .compatible = "mediatek,mt8163-vcodec-dec" },
+	{ .compatible = "mediatek,mt6739-vcodec-dec", .data = &mt6739_vdec_data },
+	{ .compatible = "mediatek,mt8163-vcodec-dec", .data = &mt8163_vdec_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mvdec_of_match);
@@ -830,5 +1022,5 @@ static struct platform_driver mvdec_driver = {
 };
 module_platform_driver(mvdec_driver);
 
-MODULE_DESCRIPTION("MediaTek MT8163 video decoder, V4L2 stateless prototype");
+MODULE_DESCRIPTION("MediaTek MT6739/MT8163 V4L2 stateless video decoder");
 MODULE_LICENSE("GPL");

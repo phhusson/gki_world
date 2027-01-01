@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT8163 VDEC: H.264 register programming.
+ * MediaTek VDEC (MT6739/MT8163): H.264 register programming.
  *
  * The decoder has no firmware. For every picture the CPU resets the core,
  * points the bitstream window at the OUTPUT buffer and reads the first slice
@@ -24,7 +24,9 @@
  */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/limits.h>
 #include <linux/math.h>
@@ -33,7 +35,7 @@
 #include <media/v4l2-h264.h>
 #include <media/videobuf2-dma-contig.h>
 
-#include "mt8163-vdec.h"
+#include "mtk-vdec.h"
 
 /* AVC_VLD bit reader and parse commands */
 #define AVLD_PEEK		0x00	/* 32-bit window, no shift */
@@ -156,7 +158,7 @@ static bool pps_flag(const struct mvdec_h264_pic *p, u32 flag)
 
 static void avld_write(struct mvdec_dev *vdev, u32 off, u32 val)
 {
-	mvdec_write(vdev, MVDEC_AVC_VLD + off, val);
+	mvdec_write(vdev, MVDEC_AVC_VLD(vdev) + off, val);
 }
 
 static void mvdec_rmw(struct mvdec_dev *vdev, u32 off, u32 clear, u32 set)
@@ -179,7 +181,7 @@ static int avld_command(struct mvdec_dev *vdev, u32 off)
 	u32 val;
 
 	avld_write(vdev, off, 1);
-	return readl_poll_timeout_atomic(vdev->base + MVDEC_AVC_VLD + off, val,
+	return readl_poll_timeout_atomic(vdev->base + MVDEC_AVC_VLD(vdev) + off, val,
 					 val, 1, 1500);
 }
 
@@ -188,9 +190,9 @@ static int avld_command(struct mvdec_dev *vdev, u32 off)
 static void br_skip(struct mvdec_dev *vdev, unsigned int n)
 {
 	for (; n >= 32; n -= 32)
-		mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_SHIFT(32));
+		mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_SHIFT(32));
 	if (n)
-		mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_SHIFT(n));
+		mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_SHIFT(n));
 }
 
 /* u(n), n = 0..32: peek the window, then shift. */
@@ -200,7 +202,7 @@ static u32 br_u(struct mvdec_dev *vdev, unsigned int n)
 
 	if (!n)
 		return 0;
-	v = mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_PEEK);
+	v = mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_PEEK);
 	if (n < 32)
 		v >>= 32 - n;
 	br_skip(vdev, n);
@@ -209,12 +211,12 @@ static u32 br_u(struct mvdec_dev *vdev, unsigned int n)
 
 static u32 br_ue(struct mvdec_dev *vdev)
 {
-	return mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_UE);
+	return mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_UE);
 }
 
 static s32 br_se(struct mvdec_dev *vdev)
 {
-	return (s32)mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_SE);
+	return (s32)mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_SE);
 }
 
 /* ---- validation and buffers --------------------------------------------- */
@@ -307,33 +309,36 @@ static int mvdec_h264_refs(struct mvdec_ctx *ctx, struct mvdec_h264_pic *p)
 
 static void mvdec_h264_reset(struct mvdec_dev *vdev)
 {
+	const struct mvdec_h264_reset_cfg *cfg = &vdev->soc->h264;
 	u32 val;
 
-	/* Exact MT8163 H264_HAL_ResetHW sequence from stock libvcodecdrv.so */
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x101);
-	mvdec_write(vdev, MVDEC_GCON + 0x00, 0x1);
-	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
-	mvdec_write(vdev, MVDEC_GCON + 0x00, 0x1);
-	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
-	val = (mvdec_read(vdev, MVDEC_MISC + 0x00) & 0xff400000) | 0x00801ff0;
-	mvdec_write(vdev, MVDEC_MISC + 0x00, val);
-	mvdec_write(vdev, MVDEC_MISC + 0xc8, 0x1f7);
-	mvdec_write(vdev, MVDEC_MISC + 0xcc, 0x53e20180);
-	mvdec_write(vdev, MVDEC_MISC + 0x178, 0x60);
-	mvdec_write(vdev, MVDEC_MISC + 0xf4, 0);
-	mvdec_write(vdev, MVDEC_MISC + 0x84, 2);
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(vdev, MVDEC_GCON + 0x18, 1);
-	mvdec_write(vdev, MVDEC_MISC + 0xec, 1);
-	mvdec_write(vdev, MVDEC_MISC + 0x04, 0x10);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0x101);
+	if (cfg->gcon_reset) {
+		mvdec_write(vdev, MVDEC_GCON(vdev) + 0x00, 0x1);
+		mvdec_write(vdev, MVDEC_MISC(vdev) + 0xf4, 0);
+		mvdec_write(vdev, MVDEC_GCON(vdev) + 0x00, 0x1);
+	}
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x84, 2);
+	val = (mvdec_read(vdev, MVDEC_MISC(vdev) + 0x00) & 0xff400000) | 0x00801ff0;
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x00, val);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xc8, cfg->misc_c8);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xcc, cfg->misc_cc);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x178, cfg->misc_178);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xf4, 0);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x84, 2);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0);
+	if (cfg->gcon_18)
+		mvdec_write(vdev, MVDEC_GCON(vdev) + 0x18, 1);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0xec, 1);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x04, cfg->misc_04);
 }
 
 /* Wait for the VLD SRAM: when bit 15 is set, until bit 0 is set. */
 static int mvdec_h264_sram_wait(struct mvdec_dev *vdev)
 {
-	if (!(mvdec_read(vdev, MVDEC_VLD + VLD_STATUS) & BIT(15)))
+	if (!(mvdec_read(vdev, MVDEC_VLD(vdev) + VLD_STATUS) & BIT(15)))
 		return 0;
-	return mvdec_poll(vdev, MVDEC_VLD + VLD_STATUS, BIT(0), BIT(0), 50000);
+	return mvdec_poll(vdev, MVDEC_VLD(vdev) + VLD_STATUS, BIT(0), BIT(0), 50000);
 }
 
 /*
@@ -348,47 +353,49 @@ static int mvdec_h264_bitstream(struct mvdec_h264_pic *p, u32 pa, u32 len,
 	u32 nal, type;
 	int ret;
 
-	mvdec_write(vdev, MVDEC_VLD + 0xc0, 0x40000);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xc0, 0x40000);
 	avld_write(vdev, AVLD_MODE, 0xae00e007);
-	mvdec_rmw(vdev, MVDEC_VLD_TOP + 0x54, 0, 1);
-	mvdec_write(vdev, MVDEC_MC + 0x24, 6);		/* H.264 */
-	mvdec_write(vdev, MVDEC_VLD + 0xb4, pa >> 6);	/* VFIFO start */
-	mvdec_write(vdev, MVDEC_VLD + 0xb8, end >> 6);	/* VFIFO end */
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x28, pred);
+	mvdec_rmw(vdev, MVDEC_VLD_TOP(vdev) + 0x54, 0, 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x24, 6);		/* H.264 */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb4, pa >> 6);	/* VFIFO start */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb8, end >> 6);	/* VFIFO end */
+	if (vdev->soc->h264.vld_ec_bit28)
+		mvdec_rmw(vdev, MVDEC_VLD(vdev) + 0xec, 0, BIT(28));
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x28, pred);
 	avld_write(vdev, AVLD_SHIFTER_RESET, 1);
 	avld_write(vdev, AVLD_SHIFTER_RESET, 0);
 
 	ret = mvdec_h264_sram_wait(vdev);
 	if (ret)
 		return ret;
-	mvdec_rmw(vdev, MVDEC_VLD + 0x110, 0, 1);
-	mvdec_write(vdev, MVDEC_VLD + 0xb0, pa);	/* read pointer */
-	mvdec_write(vdev, MVDEC_VLD + 0xb0, pa);
-	mvdec_write(vdev, MVDEC_VLD + 0x110, end);	/* write pointer */
+	mvdec_rmw(vdev, MVDEC_VLD(vdev) + 0x110, 0, 1);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb0, pa);	/* read pointer */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xb0, pa);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x110, end);	/* write pointer */
 	avld_write(vdev, AVLD_SHIFTER_RESET, 1);
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0x100);
-	mvdec_write(vdev, MVDEC_VLD + VLD_CTRL, 0);
-	mvdec_write(vdev, MVDEC_VLD + 0xcc, 0);
-	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x100000);	/* initial fetch */
-	ret = mvdec_poll(vdev, MVDEC_VLD + 0xe8, BIT(0), BIT(0), 100000);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0x100);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + VLD_CTRL, 0);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0xcc, 0);
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x8c, 0x100000);	/* initial fetch */
+	ret = mvdec_poll(vdev, MVDEC_VLD(vdev) + 0xe8, BIT(0), BIT(0), 100000);
 	dev_dbg(vdev->dev, "h264 fetch: vld f4=%08x e8=%08x b0=%08x 110=%08x ec=%08x ret=%d\n",
-		readl(vdev->base + MVDEC_VLD + 0xf4),
-		readl(vdev->base + MVDEC_VLD + 0xe8),
-		readl(vdev->base + MVDEC_VLD + 0xb0),
-		readl(vdev->base + MVDEC_VLD + 0x110),
-		readl(vdev->base + MVDEC_VLD + 0xec), ret);
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xf4),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xe8),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xb0),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0x110),
+		readl(vdev->base + MVDEC_VLD(vdev) + 0xec), ret);
 	if (ret)
 		return ret;
-	mvdec_write(vdev, MVDEC_VLD + 0x8c, 0x800000);	/* load the shifter */
+	mvdec_write(vdev, MVDEC_VLD(vdev) + 0x8c, 0x800000);	/* load the shifter */
 	avld_write(vdev, AVLD_SHIFTER_RESET, 0);
 
 	/* 4-byte (00 00 00 01) or 3-byte (00 00 01) start code at offset 0. */
-	nal = mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_PEEK);
+	nal = mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_PEEK);
 	if (nal == 0x00000001)
 		br_skip(vdev, 8);
 	else if (nal >> 8 != 0x000001)
 		return -EINVAL;
-	nal = mvdec_read(vdev, MVDEC_AVC_VLD + AVLD_PEEK) & 0xff;
+	nal = mvdec_read(vdev, MVDEC_AVC_VLD(vdev) + AVLD_PEEK) & 0xff;
 	br_skip(vdev, 32);
 
 	type = nal & 0x1f;
@@ -464,9 +471,9 @@ static int mvdec_h264_walk_tail(struct mvdec_h264_pic *p)
 	}
 	if ((pps_flag(p, V4L2_H264_PPS_FLAG_WEIGHTED_PRED) && p->st == H264_SLICE_P) ||
 	    (p->pps->weighted_bipred_idc == 1 && p->st == H264_SLICE_B)) {
-		u32 misc = mvdec_read(vdev, MVDEC_MISC + 0xf0);
+		u32 misc = mvdec_read(vdev, MVDEC_MISC(vdev) + 0xf0);
 
-		mvdec_write(vdev, MVDEC_MISC + 0xf0, misc | 1);
+		mvdec_write(vdev, MVDEC_MISC(vdev) + 0xf0, misc | 1);
 		ret = avld_command(vdev, AVLD_CMD_PWT);
 		/* The vendor sequence then writes AVC_VLD+0xF0; kept as observed. */
 		avld_write(vdev, 0xf0, misc & ~1);
@@ -529,66 +536,66 @@ static int mvdec_h264_write_lists(struct mvdec_h264_pic *p)
 	int ret;
 
 	/* P list; unused entries point at the current picture. */
-	mvdec_write(vdev, MVDEC_MC + 0x564, 0);
-	mvdec_write(vdev, MVDEC_MC + 0xb5c, 1);	/* separate per-ref chroma bases */
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x564, 0);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0xb5c, 1);	/* separate per-ref chroma bases */
 	avld_write(vdev, AVLD_LIST_RESET, 1);
-	ret = mvdec_poll(vdev, MVDEC_AVC_VLD + AVLD_LIST_RESET, BIT(0), 0, 1500);
+	ret = mvdec_poll(vdev, MVDEC_AVC_VLD(vdev) + AVLD_LIST_RESET, BIT(0), 0, 1500);
 	if (ret)
 		return ret;
 	avld_write(vdev, 0xa0, 1 << (p->sps->log2_max_frame_num_minus4 + 4));
 	avld_write(vdev, 0xa4, dec->frame_num);		/* CurrPicNum */
 	for (i = 0; i < H264_LIST_REGS; i++) {
-		mvdec_write(vdev, MVDEC_MC + 0x3dc + 4 * i, p->cur.y);
-		mvdec_write(vdev, MVDEC_MC + 0xb60 + 4 * i, p->cur.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x3dc + 4 * i, p->cur.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xb60 + 4 * i, p->cur.c);
 	}
 	for (i = 0; i < H264_LIST_REGS; i++)
-		mvdec_write(vdev, MVDEC_MV + 0x180 + 4 * i, p->cur.mv >> 4);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x180 + 4 * i, p->cur.mv >> 4);
 	for (i = 0; i < n; i++) {
 		r = &p->refs[p->p[i].index];
 		ref_words(r, &num, &attr);
-		mvdec_write(vdev, MVDEC_MC + 0x3dc + 4 * i, r->buf.y);
-		mvdec_write(vdev, MVDEC_MC + 0xb60 + 4 * i, r->buf.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x3dc + 4 * i, r->buf.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xb60 + 4 * i, r->buf.c);
 		avld_write(vdev, 0xa8 + 4 * i, num);
-		mvdec_write(vdev, MVDEC_MV + 8 * i, attr);
-		mvdec_write(vdev, MVDEC_MV + 8 * i + 4, attr | BIT(22));
+		mvdec_write(vdev, MVDEC_MV(vdev) + 8 * i, attr);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 8 * i + 4, attr | BIT(22));
 	}
 
 	/* Current POC, then the B lists with their collocated MV buffers. */
-	mvdec_write(vdev, MVDEC_MV + 0x204, dec->top_field_order_cnt & 0x3ffff);
-	mvdec_write(vdev, MVDEC_MV + 0x208, dec->bottom_field_order_cnt & 0x3ffff);
-	mvdec_write(vdev, MVDEC_MV + 0x200,
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x204, dec->top_field_order_cnt & 0x3ffff);
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x208, dec->bottom_field_order_cnt & 0x3ffff);
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x200,
 		    min(dec->top_field_order_cnt, dec->bottom_field_order_cnt) & 0x3ffff);
-	mvdec_write(vdev, MVDEC_MC + 0x568, 0);
-	mvdec_write(vdev, MVDEC_MC + 0x56c, 0);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x568, 0);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x56c, 0);
 	for (i = 0; i < H264_LIST_REGS; i++) {
-		mvdec_write(vdev, MVDEC_MC + 0x45c + 4 * i, p->cur.y);
-		mvdec_write(vdev, MVDEC_MC + 0xbe0 + 4 * i, p->cur.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x45c + 4 * i, p->cur.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xbe0 + 4 * i, p->cur.c);
 	}
 	for (i = 0; i < H264_LIST_REGS; i++) {
-		mvdec_write(vdev, MVDEC_MC + 0x4dc + 4 * i, p->cur.y);
-		mvdec_write(vdev, MVDEC_MC + 0xc60 + 4 * i, p->cur.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x4dc + 4 * i, p->cur.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xc60 + 4 * i, p->cur.c);
 	}
 	for (i = 0; i < n; i++) {
 		if (d8)		/* reduced collocated MV buffer */
-			mvdec_rmw(vdev, MVDEC_MV + 0x220, 0, BIT(5));
+			mvdec_rmw(vdev, MVDEC_MV(vdev) + 0x220, 0, BIT(5));
 		r = &p->refs[p->b0[i].index];
 		ref_words(r, &num, &attr);
-		mvdec_write(vdev, MVDEC_MC + 0x45c + 4 * i, r->buf.y);
-		mvdec_write(vdev, MVDEC_MC + 0xbe0 + 4 * i, r->buf.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x45c + 4 * i, r->buf.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xbe0 + 4 * i, r->buf.c);
 		avld_write(vdev, 0x128 + 4 * i, num);
-		mvdec_write(vdev, MVDEC_MV + 0x80 + 8 * i, attr | (r->top & 0x3ffff));
-		mvdec_write(vdev, MVDEC_MV + 0x84 + 8 * i,
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x80 + 8 * i, attr | (r->top & 0x3ffff));
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x84 + 8 * i,
 			    attr | BIT(22) | (r->bot & 0x3ffff));
 		r = &p->refs[p->b1[i].index];
 		ref_words(r, &num, &attr);
-		mvdec_write(vdev, MVDEC_MC + 0x4dc + 4 * i, r->buf.y);
-		mvdec_write(vdev, MVDEC_MC + 0xc60 + 4 * i, r->buf.c);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0x4dc + 4 * i, r->buf.y);
+		mvdec_write(vdev, MVDEC_MC(vdev) + 0xc60 + 4 * i, r->buf.c);
 		avld_write(vdev, 0x1a8 + 4 * i, num);
-		mvdec_write(vdev, MVDEC_MV + 0x100 + 8 * i, attr | (r->top & 0x3ffff));
-		mvdec_write(vdev, MVDEC_MV + 0x104 + 8 * i,
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x100 + 8 * i, attr | (r->top & 0x3ffff));
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x104 + 8 * i,
 			    attr | BIT(22) | (r->bot & 0x3ffff));
-		mvdec_write(vdev, MVDEC_MV + 0x180 + 8 * i, r->buf.mv >> 4);
-		mvdec_write(vdev, MVDEC_MV + 0x184 + 8 * i,
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x180 + 8 * i, r->buf.mv >> 4);
+		mvdec_write(vdev, MVDEC_MV(vdev) + 0x184 + 8 * i,
 			    (r->buf.mv >> 4) + (d8 ? 2 : 4));
 	}
 	return 0;
@@ -599,10 +606,10 @@ static void sl_write(struct mvdec_dev *vdev, u32 base, const u8 *c, unsigned int
 	unsigned int k;
 
 	for (k = 0; k < num; k += 4) {
-		mvdec_write(vdev, MVDEC_VLD + 0x260, base + k + 0x200);
-		mvdec_write(vdev, MVDEC_VLD + 0x264, (u32)c[k] << 24 | c[k + 1] << 16 |
+		mvdec_write(vdev, MVDEC_VLD(vdev) + 0x260, base + k + 0x200);
+		mvdec_write(vdev, MVDEC_VLD(vdev) + 0x264, (u32)c[k] << 24 | c[k + 1] << 16 |
 			    c[k + 2] << 8 | c[k + 3]);
-		mvdec_write(vdev, MVDEC_VLD + 0x260, base + k + 0x100);
+		mvdec_write(vdev, MVDEC_VLD(vdev) + 0x260, base + k + 0x100);
 	}
 }
 
@@ -641,9 +648,9 @@ static void mvdec_h264_write_params(struct mvdec_h264_pic *p, bool scaling)
 	if (sps_flag(p, V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE))
 		v |= BIT(20);
 	avld_write(vdev, 0x88, v);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x68, sps->pic_width_in_mbs_minus1 |
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x68, sps->pic_width_in_mbs_minus1 |
 		    sps->pic_height_in_map_units_minus1 << 16);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x100, (sps->bit_depth_luma_minus8 & 0xf) |
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x100, (sps->bit_depth_luma_minus8 & 0xf) |
 		    (sps->bit_depth_chroma_minus8 & 0xf) << 4);
 
 	v = (pps->weighted_bipred_idc & 3) << 3 | ((u32)pps->pic_init_qp_minus26 & 0x3f) << 5 |
@@ -667,8 +674,8 @@ static void mvdec_h264_write_params(struct mvdec_h264_pic *p, bool scaling)
 		   (pps->num_ref_idx_l1_default_active_minus1 & 0x1f) << 5 |
 		   (scaling ? GENMASK(18, 10) : 0));
 
-	mvdec_rmw(vdev, MVDEC_AVC_VLD + 0x8c, GENMASK(16, 0), p->first_mb & 0x1fff);
-	mvdec_rmw(vdev, MVDEC_AVC_VLD + 0x98, GENMASK(31, 13),
+	mvdec_rmw(vdev, MVDEC_AVC_VLD(vdev) + 0x8c, GENMASK(16, 0), p->first_mb & 0x1fff);
+	mvdec_rmw(vdev, MVDEC_AVC_VLD(vdev) + 0x98, GENMASK(31, 13),
 		  (p->slice_type & 0xf) << 13 | (p->spatial ? BIT(19) : 0) |
 		  (p->nl0 & 0x1f) << 20 | (p->nl1 & 0x1f) << 25);
 }
@@ -698,61 +705,61 @@ static int mvdec_h264_decode(struct mvdec_ctx *ctx, struct mvdec_h264_pic *p)
 	int ret;
 
 	if (sps_flag(p, V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE))
-		mvdec_rmw(vdev, MVDEC_MV + 0x220, 0, BIT(5));
-	mvdec_write(vdev, MVDEC_MISC + 0x04, 3);
-	mvdec_write(vdev, MVDEC_MC + 0x90, 4);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x58, U32_MAX);
-	mvdec_write(vdev, MVDEC_MC + 0x208, p->w);
-	mvdec_write(vdev, MVDEC_MC + 0x20c, p->h);
-	mvdec_write(vdev, MVDEC_MISC + 0x04, 0x10);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x70, p->w | p->h << 16);
+		mvdec_rmw(vdev, MVDEC_MV(vdev) + 0x220, 0, BIT(5));
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x04, 3);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x90, 4);
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x58, U32_MAX);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x208, p->w);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x20c, p->h);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x04, 0x10);
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x70, p->w | p->h << 16);
 	avld_write(vdev, 0x280, 0xbfdfb0f7);			/* error mask */
-	mvdec_write(vdev, MVDEC_MC + 0x220, 1);
-	mvdec_write(vdev, MVDEC_MC + 0x224, p->cur.y >> 9);
-	mvdec_write(vdev, MVDEC_MC + 0x228, p->cur.c >> 8);
-	mvdec_write(vdev, MVDEC_MC + 0x250, 1);
-	mvdec_write(vdev, MVDEC_MC + 0x238, 3);
-	mvdec_write(vdev, MVDEC_MC + 0x260, p->w / 16 - 1);
-	mvdec_write(vdev, MVDEC_MC + 0x264, p->h / 16 - 1);
-	mvdec_write(vdev, MVDEC_MC + 0x22c, DIV_ROUND_UP(p->pitch, 16));
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x220, 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x224, p->cur.y >> 9);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x228, p->cur.c >> 8);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x250, 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x238, 3);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x260, p->w / 16 - 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x264, p->h / 16 - 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x22c, DIV_ROUND_UP(p->pitch, 16));
 	/* Output write window, covering both planes. */
-	mvdec_write(vdev, MVDEC_MC + 0x850, hi >> 4);
-	mvdec_write(vdev, MVDEC_MC + 0x854, lo >> 4);
-	mvdec_write(vdev, MVDEC_MC + 0x858, 1);
-	mvdec_write(vdev, MVDEC_MC + 0x5e4, 0x20000);
-	mvdec_write(vdev, MVDEC_MC + 0x560, p->cur.y);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x850, hi >> 4);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x854, lo >> 4);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x858, 1);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x5e4, 0x20000);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x560, p->cur.y);
 	/* Chroma offset from luma; the vendor layout has C right after Y. */
-	mvdec_write(vdev, MVDEC_MC + 0x55c, p->cur.c - p->cur.y);
-	mvdec_write(vdev, MVDEC_MC + 0x980, DIV_ROUND_UP(p->pitch, 16));
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x55c, p->cur.c - p->cur.y);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0x980, DIV_ROUND_UP(p->pitch, 16));
 	avld_write(vdev, 0x2c8, 0xf9040039);
-	mvdec_write(vdev, MVDEC_MV + 0x20c, p->cur.mv >> 4);
+	mvdec_write(vdev, MVDEC_MV(vdev) + 0x20c, p->cur.mv >> 4);
 	avld_write(vdev, 0x9c, ((u32)p->qp_delta & 0x7f) | (p->dis & 3) << 7 |
 		   ((u32)p->alpha & 0xf) << 9 | ((u32)p->beta & 0xf) << 13 |
 		   (p->nal_ref_idc & 3) << 17 | (p->idr ? BIT(19) : 0) |
 		   (p->cabac_init & 3) << 20);
 	if (pps_flag(p, V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE))
 		avld_write(vdev, AVLD_CABAC_INIT, 1);
-	ret = mvdec_poll(vdev, MVDEC_AVC_VLD + AVLD_STATUS, AVLD_STATUS_BUSY, 0, 1500);
+	ret = mvdec_poll(vdev, MVDEC_AVC_VLD(vdev) + AVLD_STATUS, AVLD_STATUS_BUSY, 0, 1500);
 	if (ret)
 		return ret;
-	mvdec_rmw(vdev, MVDEC_MC + 0x5e4, 0, BIT(12));
+	mvdec_rmw(vdev, MVDEC_MC(vdev) + 0x5e4, 0, BIT(12));
 	/* Frame (not field) output. */
-	mvdec_rmw(vdev, MVDEC_MC + 0x920, 0, BIT(24));
-	mvdec_rmw(vdev, MVDEC_MC + 0x768, GENMASK(2, 0), 4);
-	mvdec_rmw(vdev, MVDEC_MISC + 0xf0, 0, 1);
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x6c, (p->sps->pic_width_in_mbs_minus1 + 1) *
+	mvdec_rmw(vdev, MVDEC_MC(vdev) + 0x920, 0, BIT(24));
+	mvdec_rmw(vdev, MVDEC_MC(vdev) + 0x768, GENMASK(2, 0), 4);
+	mvdec_rmw(vdev, MVDEC_MISC(vdev) + 0xf0, 0, 1);
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x6c, (p->sps->pic_width_in_mbs_minus1 + 1) *
 		    (p->sps->pic_height_in_map_units_minus1 + 1));	/* MBs */
-	mvdec_write(vdev, MVDEC_VLD_TOP + 0x50, U32_MAX);
-	mvdec_write(vdev, MVDEC_MC + 0xa20, lower_32_bits(ctx->aux[H264_AUX_VLD].dma));
-	mvdec_write(vdev, MVDEC_MC + 0xa24, lower_32_bits(ctx->aux[H264_AUX_PP].dma));
+	mvdec_write(vdev, MVDEC_VLD_TOP(vdev) + 0x50, U32_MAX);
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0xa20, lower_32_bits(ctx->aux[H264_AUX_VLD].dma));
+	mvdec_write(vdev, MVDEC_MC(vdev) + 0xa24, lower_32_bits(ctx->aux[H264_AUX_PP].dma));
 	avld_write(vdev, 0x2d0, 0x103);
 	avld_write(vdev, 0x2d4, 0xc210);
-	mvdec_rmw(vdev, MVDEC_MISC + 0x28, 0, 1);
-	mvdec_write(vdev, MVDEC_MISC + 0x3c, lo);
-	mvdec_write(vdev, MVDEC_MISC + 0x40, hi);
+	mvdec_rmw(vdev, MVDEC_MISC(vdev) + 0x28, 0, 1);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x3c, lo);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x40, hi);
 	mvdec_h264_mv_window(ctx, &mv_lo, &mv_hi);
-	mvdec_write(vdev, MVDEC_MISC + 0x54, mv_lo);
-	mvdec_write(vdev, MVDEC_MISC + 0x58, mv_hi);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x54, mv_lo);
+	mvdec_write(vdev, MVDEC_MISC(vdev) + 0x58, mv_hi);
 	avld_write(vdev, AVLD_MODE, 0xae80e007);	/* with error concealment */
 	avld_write(vdev, AVLD_START, 1);
 	return 0;
@@ -816,11 +823,35 @@ int mvdec_h264_run(struct mvdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		dev_dbg(vdev->dev, "step sram_wait %d\n", ret);
 		goto out;
 	}
+	ret = mvdec_lockhw(vdev);
+	if (ret) {
+		dev_dbg(vdev->dev, "step lockhw %d\n", ret);
+		goto out;
+	}
 	mvdec_h264_reset(vdev);
-	avld_write(vdev, 0x280, 0xbfdfb2f7);
-	mvdec_write(vdev, MVDEC_MISC + 0x160, 0x65ff10);
+	if (vdev->soc->h264.avld_280)
+		avld_write(vdev, 0x280, vdev->soc->h264.avld_280);
+	if (vdev->soc->h264.misc_160)
+		mvdec_write(vdev, MVDEC_MISC(vdev) + 0x160,
+			    vdev->soc->h264.misc_160);
+	if (vdev->soc->h264.post_reset_us)
+		usleep_range(vdev->soc->h264.post_reset_us,
+			     vdev->soc->h264.post_reset_us * 2);
 	ret = mvdec_h264_bitstream(p, lower_32_bits(src_pa), len,
 				   lower_32_bits(ctx->aux[H264_AUX_PRED].dma));
+	if (ret && vdev->soc->has_mt6739_smi && device_iommu_mapped(vdev->dev)) {
+		struct iommu_domain *dom = iommu_get_domain_for_dev(vdev->dev);
+		phys_addr_t src_phys = dom ? iommu_iova_to_phys(dom, src_pa) : 0;
+
+		if (src_phys) {
+			for (i = 0; i < 11; i++)
+				writel(readl(vdev->larb + 0x380 + 4 * i) & ~BIT(0),
+				       vdev->larb + 0x380 + 4 * i);
+			mvdec_h264_reset(vdev);
+			ret = mvdec_h264_bitstream(p, lower_32_bits(src_phys), len,
+						   lower_32_bits(ctx->aux[H264_AUX_PRED].dma));
+		}
+	}
 	if (ret) {
 		dev_dbg(vdev->dev, "step bitstream %d\n", ret);
 		goto out;
