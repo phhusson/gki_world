@@ -693,6 +693,26 @@ Pass 31 (PMIC RTC alarm ownership check + 8-min s2idle with apps_rsc <2,3,3,0>):
   Next: Neon #3 (arch_timer_shutdown CNTV_CVAL_EL0 = ~0ULL + cluster_cl5 alone)
   and Neon #4/#5 (remaining BCMs MC1/MC2/SH2, MDSS_RSCC, SPSS).
 
+Pass 32 (Neon #3 A/B: CVAL=~0ULL reverted + cluster_cl5 only on cluster_pd0..2):
+  1. Combined test (boot-linux-n3.itb: cluster_cl5 only + arch_timer_shutdown
+     writing ARCH_TIMER_REG_CVAL=~0ULL + RSC_DRV_PCIE init):
+     - Hard-wedged during blanked idle (backlight off, no USB, no watchdog
+       reset after 2 min; short power-button press triggered reset).
+  2. Clean A/B split (boot-linux-cl5.itb: reverted CVAL=~0ULL, kept
+     cluster_cl5 only on cluster_pd0..2 + apps_rsc <2,3,3,0> + RSC_DRV_PCIE init):
+     - Ran completely stably!
+     - With display ON & USB bound (20s, cl5.log):
+       apss: 127 -> 184 (+57, ~6.85s / 20.01s = 34.3%), cxsd=0, aosd=0, ddr=0.
+     - With display blanked & USB suspended (25s, cl5_clean.log):
+       apss: 254 -> 322 (+68, ~8.25s / 25.01s = 33.0%), cdsp +25.01s asleep,
+       cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+  Takeaway:
+    - CVAL=~0ULL in arch_timer_shutdown() caused the hard wedge -> reverted.
+    - cluster_cl5 alone (matching sm8750.dtsi) + apps_rsc <2,3,3,0> + RSC_DRV_PCIE
+      init is rock-solid and gives strong APSS sleep (~33-34% even with screen on!),
+      yet cxsd/aosd/ddr remain 0.
+
+
 
 
 

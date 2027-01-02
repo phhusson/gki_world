@@ -122,6 +122,19 @@
 	domain-idle-states = <&system_drips>;
 };
 
+/* Match sm8750.dtsi: attach only cluster_cl5 so cl4 cannot block SS3 promotion. */
+&cluster_pd0 {
+	domain-idle-states = <&cluster_cl5>;
+};
+
+&cluster_pd1 {
+	domain-idle-states = <&cluster_cl5>;
+};
+
+&cluster_pd2 {
+	domain-idle-states = <&cluster_cl5>;
+};
+
 /*
  * Match hardware DRV_PRNT_CHLD_CONFIG (0x800c8104 -> 8 TCSes, 16 cmds/TCS)
  * and Windows qcpep8380.sys ({0x2, 0x5, 0x2}): TCS 0..1 ACTIVE, 2..4 SLEEP, 5..7 WAKE.
