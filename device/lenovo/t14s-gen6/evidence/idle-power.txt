@@ -785,3 +785,37 @@ Pass 34 (nopcie DT + RSC_DRV_PCIE + TCS2 zeroed + qcadsp8380/qcpep8380 scan):
        ExemptPStateSlpmBlockingComponents.
      - qcpep.wd8380.inf sets DisableClusterLpm=0x0, DisableSystemLPM=0x2,
        SelectivelyEnableDdrPerfMode=0x1, DDRPerfModeCpuFreqThresholdMhz=2600.
+
+Pass 35 (BREAKTHROUGH: AOP lpm_mon cxpc/rbsc blocker buffer at 0x0c320000):
+  Disassembled qcpep8380.sys caller (0x24f588) of {class: lpm_mon, type: %ls,
+  dur: %d, flush: %d, ts_adj: %d%s} and type table (rva 0x38d748):
+    [0] "cxpc"  (CX Power Collapse)
+    [1] "rbsc"  (Resource Bus / Sleep Collapse)
+  1. Sent via temporary qcom_aoss/raw debugfs (reverted after testing):
+     - {class: lpm_mon, type: cxpc, dur: 5000, flush: 1, ts_adj: 0} -> ret=0
+     - {class: lpm_mon, type: rbsc, dur: 5000, flush: 1, ts_adj: 0} -> ret=0
+     (Note: QMP_MSG_LEN in Linux qcom_aoss.c is 64, so ", log_once: true" was
+     rejected with -EINVAL.)
+  2. Live AOP output buffer at 0x0c320000 (pointed to by 0x0c3f0024 in AOP SRAM):
+     - +00: tag (0x000024cc = cxpc, 0x000024aa = rbsc)
+     - +04: 0x01000000 | dur_ms (echoed 0x1388=5000, 0x07d0=2000, 0x03e8=1000,
+            0x2710=10000)
+     - +08: 19.2 MHz timestamp; +12..+35: 24-byte blocker array (0x01=blocking,
+            0x00=clear); next snapshot starts at +36 (5.000s = 96M ticks later).
+  3. Live subsystem mapping proven via CXPC diffs:
+     - adsp stopped + cdsp stopped: bytes 5 (+17), 10 (+22), 21 (+33) = 0x01.
+     - adsp stopped + cdsp running: bytes 5 (+17), 21 (+33) = 0x01 (byte 10 -> 0!).
+     - adsp running + cdsp running (settled): ONLY byte 21 (+33, 0x0c320021) = 0x01!
+     -RBSC (adsp+cdsp running, disp blank, USB susp, RSCC init): bytes 0,1,2,3,6,21 = 0x01.
+     - IMPORTANT: stopping adsp/cdsp via remoteproc stop in Passes 22-34 actually
+       SET bytes 5 and 10 to 0x01 (blocking CXPC)! Keeping them running clears both.
+  4. DDR 200 MHz + 25s clean idle (adsp+cdsp running, RSC_DRV_PCIE init,
+     prevent_*=0, ddr fixed=200 + capped=200 + starc=allow(1) + qdss=0,
+     display blanked, USB suspended):
+     - DDR held at 200 MHz 100.0% of the 25s (+481.0M ticks = 25.05s; 547/2092=+0).
+     - apss: 708 -> 863 (+155, +347.5M ticks = 18.10s / 25s = 72.4%).
+     - CXPC after 25s: +12..+28 all 0x00000000, +32 = 0x00000100 (ONLY byte 21!).
+     - cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+  Takeaway:
+    - Out of all 24 AOP CXPC blocker slots, 23 are 0x00; ONLY index 21
+      (0x0c320021) remains 0x01 and is blocking CXSD/AOSD/DDR LPM.
