@@ -722,3 +722,40 @@ Pass 32 (Neon #3 A/B: CVAL=~0ULL reverted + cluster_cl5 only on cluster_pd0..2):
 
 
 
+Pass 33 (Neon #4 + #5: zero all 24 cmd-db BCMs + 6 non-BCM SLEEP votes + SMEM scan + MDSS_RSCC):
+  Used temporary debugfs helpers in rpmh.c (rpmh_dbg/{cache,cmd}) and qcom_stats.c
+  (smem_scan for items 605..635), all reverted after testing and clean FIT rebuilt.
+  1. SMEM scan (605..635, pid 0..20 + ANY):
+     - Only sleep stats present: adsp (606/2, cnt=29891), cdsp (607/5, cnt=2,
+       asleep), adsp_island (613/2, cnt=0), apss (631, cnt=130).
+     - No SPSS/CPUCP/AOP sleep_stats entry found in SMEM 605..635.
+  2. MDSS_RSCC (DRV 9) clocks:
+     - disp_cc_mdss_rscc_ahb_clk: cnt=0, prep=0.
+     - disp_cc_mdss_rscc_vsync_clk: cnt=0, prep=0.
+  3. apps_rsc (DRV 2) cache & batch_cache audit:
+     - Non-zero non-BCM SLEEP votes: 0x30000=5, 0x30010=2, 0x30080=1,
+       0x300e0=3, 0x45004=1, 0x45104=1 (all others 0xffffffff / skipped).
+     - batch_cache SLEEP votes: MC0 (0x50000)=0x601182f9, SH1 (0x50008)=0x2014817c,
+       SH0 (0x50004)=0x601182f9 (remaining 6 BCMs already 0x40000000 / 0).
+     - Note: rpmh_dbg cmd wrote SLEEP=0x40000000 into ctrlr->cache, which did NOT
+       override batch_cache in hardware TCS2 (0x17521240); direct gkiw-devmem
+       writes to TCS2 cmd0/1/2 (0x1752127c/94/ac) were required, and were verified
+       held at 0x40000000 / 0x0 / 0x40000000 at both START and END of idle25_z.
+  4. RSC_DRV_PCIE init + 24 BCMs zeroed (21 ACTIVE + 24 SLEEP) + 6 non-BCM SLEEP
+     votes zeroed + adsp/cdsp stopped + display blanked + USB suspended (25s):
+     - idle25 (before TCS2 override): apss +195.4M ticks (10.18s / 25s = 40.7%),
+       DDR 547MHz +195.4M ticks (10.18s), 2092MHz +286.0M ticks (14.89s).
+     - idle25_z (TCS2 cmd0/1/2 verified 0x40000000/0x0/0x40000000 start & end):
+       apss 1338 -> 1520 (+182, +403.1M ticks = 21.00s / 25s = 84.0%!),
+       DDR 547MHz +403.2M ticks (21.00s), 2092MHz +77.1M ticks (4.02s),
+       200MHz +0 ticks, cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+  5. Live ACTIVE=0 test on MC0 (0x50000), SH0 (0x50004), SH1 (0x50008):
+     - All 3 accepted 0x40000000 cleanly; over 3s even with USB & display ON,
+       DDR dropped from 2092MHz -> 547MHz 100% (+57.9M ticks = 3.018s),
+       2092MHz only +42k ticks (0.002s), cxsd=0, aosd=0, ddr=0.
+  Takeaway:
+    - APSS sleep jumped to an all-time high of 84.0% (21.0s / 25s) with
+      RSC_DRV_PCIE init + zeroed TCS2.
+    - Completely rules out apps_rsc (DRV 2) BCM/ARC/XO votes, ADSP, CDSP, and
+      MDSS_RSCC as the blocker: a 547 MHz DDR floor (CP IDX 2) is held by
+      something outside apps_rsc (likely PCIe/other DRV/AOP floor).
