@@ -41,6 +41,7 @@ done
 
 if [ ! -f "$KERNEL/Makefile" ]; then
 	echo "creating kernel worktree $KERNEL from .kernel/linux-6.18.y"
+	git -C "$ROOT/.kernel/linux-6.18.y" worktree prune
 	git -C "$ROOT/.kernel/linux-6.18.y" worktree add --detach "$KERNEL" HEAD
 fi
 
