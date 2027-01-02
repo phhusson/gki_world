@@ -819,3 +819,32 @@ Pass 35 (BREAKTHROUGH: AOP lpm_mon cxpc/rbsc blocker buffer at 0x0c320000):
   Takeaway:
     - Out of all 24 AOP CXPC blocker slots, 23 are 0x00; ONLY index 21
       (0x0c320021) remains 0x01 and is blocking CXSD/AOSD/DDR LPM.
+
+Pass 36 (Hunting AOP CXPC index 21 at 0x0c320021; stuck VOTABLE PCIe GDSCs):
+  Used temporary qcom_aoss/raw debugfs (reverted after testing, clean FIT rebuilt).
+  1. Ruled out for CXPC index 21 (0x0c320020 stayed 0x00000100 in all checks):
+     - Display / MDSS: unbound ae00000.display-subsystem (mdss_gdsc -> off-0).
+     - USB-C retimers: unbound 6-0008 and 9-0008 (clk3=0, clk4=0).
+     - USB-MP: collapsed gcc_usb30_mp_gdsc (0x00117004: 0xf822f800 -> 0x0022f801).
+     - USB-SEC: suspended a8f8800.usb on nopcie-nousbmp-nobt.
+     - Bluetooth UART14 / USB-MP / PCIe DT nodes (boot-linux-idx21-np.itb using
+       x1e78100-lenovo-thinkpad-t14s-nopcie-nousbmp-nobt.dtb + RSC_DRV_PCIE init).
+  2. NEW HARDWARE FINDING on nopcie-nousbmp-nobt:
+     - All 4 bootloader-enabled PCIe GDSCs (all flagged VOTABLE in
+       gcc-x1e80100.c) ALREADY have SW_COLLAPSE=1 (bit 0 = 1), yet PWR_ON
+       (bits 31:27 = 0xf8) remains STUCK ON:
+         * gcc_pcie_4_gdsc     (0x0016b004): 0xf822f801 -> 0xf822f801
+         * gcc_pcie_4_phy_gdsc (0x0016c000): 0xf8222801 -> 0xf8222801
+         * gcc_pcie_6a_gdsc    (0x00131004): 0xf822f801 -> 0xf822f801
+         * gcc_pcie_6_phy_gdsc (0x0018e000): 0xf8222801 -> 0xf8222801
+       (Compare: gcc_pcie_6b_gdsc 0x0018d004 = 0x0022f801, off cleanly;
+        gcc_usb30_mp_gdsc 0x00117004 collapsed cleanly 0xf822f800 -> 0x0022f801.)
+     - Something outside Linux's SW_COLLAPSE bit (another GCC GDSC voter such as
+       UEFI/TZ/PCIE_RSCC/AOP) is holding PCIe 4 & 6a + PHYs powered on.
+     - Note: qcom_pcie uses suppress_bind_attrs (unbind returned EACCES on the
+       normal DT), and 0x00152028 still had gcc_cfg_noc_pcie_anoc_north_ahb_clk
+       (bit 22) and gcc_cnoc_pcie_south_sf_axi_clk (bit 12) enabled.
+  3. Next step:
+     - Find who holds the second vote on gcc_pcie_4/4_phy/6a/6_phy (e.g.
+       TZ/UEFI/PCIE_RSCC/qcom_pcie reset) and check whether clearing it clears
+       AOP CXPC index 21 (0x0c320021).
