@@ -2,19 +2,15 @@ diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
 index 226265b31..0ffef9460 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -29,9 +29,13 @@
- #include <linux/reset-controller.h>
+@@ -30,5 +30,9 @@
  #include <linux/sizes.h>
  #include <linux/types.h>
 +#include <linux/unaligned.h>
  
 +#include <dt-bindings/firmware/qcom,scm.h>
  #include <dt-bindings/interrupt-controller/arm-gic.h>
- 
-+#include <asm/cacheflush.h>
 +
- #include "qcom_scm.h"
- #include "qcom_tzmem.h"
++#include <asm/cacheflush.h>
  
 @@ -107,12 +111,18 @@ enum qcom_scm_qseecom_tz_owner {
  enum qcom_scm_qseecom_tz_svc {
@@ -142,7 +138,7 @@ index 226265b31..0ffef9460 100644
  	if (status)
  		return status;
  
-@@ -2030,6 +2093,733 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2030,6 +2093,742 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  }
  EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
  
