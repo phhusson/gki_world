@@ -638,6 +638,17 @@ Pass 28 (Windows powercfg /sleepstudy ground-truth):
     - Next Linux target: check \_SB.UR15 (a98000.serial / hci0 BT) runtime PM &
       genpd/clock state — we haven't disabled/unbound BT UART14 in our clean idle tests.
 
+Pass 29 (zero-PCIe, zero-USB-MP, zero-BT-UART14, clk3=0, clk4=0 clean idle):
+  - Runtime unbinding hci_uart_qca (serial0-0) oopsed (preempt_count 1), so built
+    temporary RAM-only FIT boot-linux-nobt.itb (disables /soc@0/geniqup@ac0000/serial@a98000
+    on top of nopcie-nousbmp).
+  - Clean 15s idle (bt=, clk3=0, clk4=0, sec=suspended, zero PCIe/USB-MP/TCSR,
+    display blanked, adsp off, cdsp asleep +15.0s):
+    - apss: 64 -> 69 (+5, ~676 ms)
+    - cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11/0xd0: all 0.
+  Takeaway: Bluetooth UART14 (\_SB.UR15 / a98000.serial) is also eliminated.
+
+
 
 
 
