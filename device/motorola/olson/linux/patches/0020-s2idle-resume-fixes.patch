@@ -1,0 +1,88 @@
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 8372a0de6..b54ac6ce1 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -301,7 +301,11 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 
+ 	msleep(140);
+ 
+-	/* double check whether the touch is functional */
++	/*
++	 * Double check whether the touch is functional. If a shared supply
++	 * kept the controller powered across suspend, it won't emit a fresh
++	 * BOOT_COMPLETE event; fall through to the BOOT_STATUS check below.
++	 */
+ 	ret = i2c_smbus_read_i2c_block_data(sdata->client,
+ 					    S6SY761_READ_ONE_EVENT,
+ 					    S6SY761_EVENT_SIZE,
+@@ -314,7 +318,9 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 	if ((event != S6SY761_EVENT_INFO &&
+ 	     event != S6SY761_EVENT_VENDOR_INFO) ||
+ 	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
+-		return -ENODEV;
++		dev_dbg(&sdata->client->dev,
++			"no boot complete event (0x%02x 0x%02x), checking boot status\n",
++			buffer[0], buffer[1]);
+ 	}
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
+diff --git a/drivers/irqchip/irq-madera.c b/drivers/irqchip/irq-madera.c
+index b32982c11..8769fd100 100644
+--- a/drivers/irqchip/irq-madera.c
++++ b/drivers/irqchip/irq-madera.c
+@@ -115,6 +115,16 @@ static int madera_suspend(struct device *dev)
+ static int madera_suspend_noirq(struct device *dev)
+ {
+ 	struct madera *madera = dev_get_drvdata(dev->parent);
++	struct irq_data *irq_data = irq_get_irq_data(madera->irq);
++
++	/*
++	 * If suspend_device_irqs() already enabled this wakeup IRQ (e.g.
++	 * IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND), or it isn't a wakeup IRQ,
++	 * do not call enable_irq() again.
++	 */
++	if (!irq_data || !irqd_is_wakeup_set(irq_data) ||
++	    !irqd_irq_disabled(irq_data))
++		return 0;
+ 
+ 	dev_dbg(madera->irq_dev, "No IRQ suspend, reenabling IRQ\n");
+ 
+@@ -127,6 +137,11 @@ static int madera_suspend_noirq(struct device *dev)
+ static int madera_resume_noirq(struct device *dev)
+ {
+ 	struct madera *madera = dev_get_drvdata(dev->parent);
++	struct irq_data *irq_data = irq_get_irq_data(madera->irq);
++
++	if (!irq_data || !irqd_is_wakeup_set(irq_data) ||
++	    irqd_is_enabled_on_suspend(irq_data))
++		return 0;
+ 
+ 	dev_dbg(madera->irq_dev, "No IRQ resume, disabling IRQ\n");
+ 
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+index 9a2432cea..80b72eb5a 100644
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -336,7 +336,8 @@ static const struct of_device_id ak7375_of_table[] = {
+ MODULE_DEVICE_TABLE(of, ak7375_of_table);
+ 
+ static const struct dev_pm_ops ak7375_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++				pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume, NULL)
+ };
+ 
+diff --git a/drivers/mfd/madera-core.c b/drivers/mfd/madera-core.c
+index 2f74a8c64..aa54210e9 100644
+--- a/drivers/mfd/madera-core.c
++++ b/drivers/mfd/madera-core.c
+@@ -365,6 +365,8 @@ static int __maybe_unused madera_runtime_suspend(struct device *dev)
+ }
+ 
+ const struct dev_pm_ops madera_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++				pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(madera_runtime_suspend,
+ 			   madera_runtime_resume,
+ 			   NULL)
