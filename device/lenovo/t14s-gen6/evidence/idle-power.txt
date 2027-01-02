@@ -648,6 +648,36 @@ Pass 29 (zero-PCIe, zero-USB-MP, zero-BT-UART14, clk3=0, clk4=0 clean idle):
     - cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11/0xd0: all 0.
   Takeaway: Bluetooth UART14 (\_SB.UR15 / a98000.serial) is also eliminated.
 
+Pass 30 (Neon offline analysis -> apps_rsc tcs-config fix + RSC_DRV_PCIE 0x010f0000):
+  1. Fixed apps_rsc qcom,tcs-config in board.dts:
+       <ACTIVE_TCS 3>, <SLEEP_TCS 2>, <WAKE_TCS 2>, <CONTROL_TCS 0>
+       -> <ACTIVE_TCS 2>, <SLEEP_TCS 3>, <WAKE_TCS 3>, <CONTROL_TCS 0>
+     matching hardware DRV_PRNT_CHLD_CONFIG (0x800c8104 = 8 TCSes, 16 cmds/TCS)
+     and Windows qcpep8380.sys ({0x2, 0x5, 0x2}: TCS 0..1 ACTIVE, 2..4 SLEEP, 5..7 WAKE).
+     Verified live: 0x17520d00 (IRQ_ENABLE) dropped 0x7 -> 0x3 (no longer enables IRQ
+     on hardware SLEEP TCS 2). Also added qcom,qmp = <&aoss_qmp> to sram@c3f0000
+     so ddr_stats auto-syncs durations (0xd0 populated automatically on boot).
+     20s clean idle (tcs2.log, PCIe/USB suspended, ps8830 unbound, adsp off, blanked):
+       apss: 54 -> 72 (+18, ~2.29s / 20s = 11.5%), cxsd=0, aosd=0, ddr=0.
+  2. Discovered RSC_DRV_PCIE (0x010f0000, DRV 16) live state after enabling
+     gcc_pcie_rscc_ahb_clk + gcc_pcie_rscc_xo_clk (0x00152028 |= 0x60000):
+     - Bootloader default:
+       - 0x010f0000 = 0x00030000 (ID), 0x010f000c = 0x60000003 (NCPT=12, NUM_TCS=3)
+       - 0x010f0048 = 0x00000000 (PCIE RSC HW solver / LPM DISABLED!)
+       - 0x010f0120 = 0x00000001 (PCIE_FORCE_WAKE_CMD STUCK ASSERTED!)
+       - 0x010f0124 = 0x00000000 (awake), 0x010f04bc = 0, 0x010f04c0 = 0
+     - Applied Windows qcpep8380.sys 0x217fa0 init:
+       - 0x010f04bc = 0x9, 0x010f04c0 = 0x10, 0x010f0048 = 0x80000000, 0x010f0120 = 0
+       - Verified 0x010f0124 flipped 0x0 -> 0x2 (FORCE_WAKE released acked!).
+       - All 3 TCSes (0/1/2) on 0x010f0000 are empty (all zeros).
+     - 25s clean idle (pcie_rsc.log, PCIe/USB suspended, ps8830 unbound, adsp off, blanked):
+       apss: 340 -> 423 (+83, ~9.50s / 25.02s = 38.0% — 3.3x higher than tcs2.log!),
+       cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+  Next: test real s2idle with both apps_rsc <2,3,3,0> and RSC_DRV_PCIE initialized
+  (and check Neon #3: arch_timer_shutdown CNTV_CVAL_EL0 + cluster_cl5 alone;
+   Neon #4: MC1/MC2/SH2/all 24 BCMs; Neon #5: MDSS_RSCC / SPSS).
+
+
 
 
 

@@ -122,6 +122,22 @@
 	domain-idle-states = <&system_drips>;
 };
 
+/*
+ * Match hardware DRV_PRNT_CHLD_CONFIG (0x800c8104 -> 8 TCSes, 16 cmds/TCS)
+ * and Windows qcpep8380.sys ({0x2, 0x5, 0x2}): TCS 0..1 ACTIVE, 2..4 SLEEP, 5..7 WAKE.
+ * Mainline hamoa.dtsi mistakenly configures TCS 2 as ACTIVE_TCS (enabling IRQ_ENABLE bit 2
+ * on hardware SLEEP TCS #0 and leaving TCS 7 untouched).
+ */
+&apps_rsc {
+	qcom,tcs-config = <ACTIVE_TCS    2>, <SLEEP_TCS     3>,
+			  <WAKE_TCS      3>, <CONTROL_TCS   0>;
+};
+
+/* Auto-sync ddr_stats durations via AOSS QMP (matches sm8750.dtsi). */
+&{/soc@0/sram@c3f0000} {
+	qcom,qmp = <&aoss_qmp>;
+};
+
 /* Force ss1 (user-adjacent USB-C) into HS peripheral mode for gkiw-adbd. */
 &usb_1_ss0 {
 	status = "disabled";
