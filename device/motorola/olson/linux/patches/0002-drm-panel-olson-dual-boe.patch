@@ -42,10 +42,10 @@ index 3615a761b..9463ab6de 100644
  obj-$(CONFIG_DRM_PANEL_SAMSUNG_LD9040) += panel-samsung-ld9040.o
 diff --git a/drivers/gpu/drm/panel/panel-boe-olson-inner.c b/drivers/gpu/drm/panel/panel-boe-olson-inner.c
 new file mode 100644
-index 000000000..266e39907
+index 000000000..c36ea61a5
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-boe-olson-inner.c
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Motorola Razr 2019 (olson) inner foldable OLED display panel driver.
@@ -129,9 +129,12 @@ index 000000000..266e39907
 +	if (ret < 0) {
 +		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 +		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++		return ret;
 +	}
 +
-+	return ret;
++	backlight_enable(ctx->panel.backlight);
++
++	return 0;
 +}
 +
 +static int boe_olson_inner_unprepare(struct drm_panel *panel)
@@ -149,6 +152,7 @@ index 000000000..266e39907
 +	struct boe_olson_inner *ctx = to_boe_olson_inner(panel);
 +	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 +
++	backlight_disable(ctx->panel.backlight);
 +	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 +	mipi_dsi_msleep(&dsi_ctx, 35);
 +	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
@@ -302,10 +306,10 @@ index 000000000..266e39907
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/gpu/drm/panel/panel-boe-olson-outer.c b/drivers/gpu/drm/panel/panel-boe-olson-outer.c
 new file mode 100644
-index 000000000..1220b0b4d
+index 000000000..dedb8393c
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-boe-olson-outer.c
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,256 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Motorola Razr 2019 (olson) outer Quick View display panel driver.
@@ -386,9 +390,12 @@ index 000000000..1220b0b4d
 +	if (ret < 0) {
 +		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 +		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++		return ret;
 +	}
 +
-+	return ret;
++	backlight_enable(ctx->panel.backlight);
++
++	return 0;
 +}
 +
 +static int boe_olson_outer_unprepare(struct drm_panel *panel)
@@ -406,6 +413,7 @@ index 000000000..1220b0b4d
 +	struct boe_olson_outer *ctx = to_boe_olson_outer(panel);
 +	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 +
++	backlight_disable(ctx->panel.backlight);
 +	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 +	mipi_dsi_msleep(&dsi_ctx, 35);
 +	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);

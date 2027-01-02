@@ -1,8 +1,53 @@
 diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
-index 8372a0de6..b54ac6ce1 100644
+index 8372a0de6..17be7b631 100644
 --- a/drivers/input/touchscreen/s6sy761.c
 +++ b/drivers/input/touchscreen/s6sy761.c
-@@ -301,7 +301,11 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+@@ -108,6 +108,7 @@ struct s6sy761_data {
+ 
+ 	u16 devid;
+ 	u8 tx_channel;
++	bool powered;
+ };
+ 
+ /*
+@@ -255,9 +256,21 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+ 	return IRQ_HANDLED;
+ }
+ 
++static int s6sy761_power_on(struct s6sy761_data *sdata);
++static void s6sy761_power_off(void *data);
++
+ static int s6sy761_input_open(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
++	int ret;
++
++	if (!sdata->powered) {
++		ret = s6sy761_power_on(sdata);
++		if (ret)
++			return ret;
++		enable_irq(sdata->client->irq);
++		sdata->powered = true;
++	}
+ 
+ 	return i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+ }
+@@ -267,9 +280,14 @@ static void s6sy761_input_close(struct input_dev *dev)
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
+ 	int ret;
+ 
++	if (!sdata->powered)
++		return;
++
+ 	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+ 	if (ret)
+ 		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
++
++	s6sy761_power_off(sdata);
+ }
+ 
+ static ssize_t s6sy761_sysfs_devid(struct device *dev,
+@@ -301,7 +319,11 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
  
  	msleep(140);
  
@@ -15,7 +60,7 @@ index 8372a0de6..b54ac6ce1 100644
  	ret = i2c_smbus_read_i2c_block_data(sdata->client,
  					    S6SY761_READ_ONE_EVENT,
  					    S6SY761_EVENT_SIZE,
-@@ -314,7 +318,9 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+@@ -314,7 +336,9 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
  	if ((event != S6SY761_EVENT_INFO &&
  	     event != S6SY761_EVENT_VENDOR_INFO) ||
  	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
@@ -26,6 +71,58 @@ index 8372a0de6..b54ac6ce1 100644
  	}
  
  	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
+@@ -381,9 +405,13 @@ static void s6sy761_power_off(void *data)
+ {
+ 	struct s6sy761_data *sdata = data;
+ 
++	if (!sdata->powered)
++		return;
++
+ 	disable_irq(sdata->client->irq);
+ 	regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
+ 						sdata->regulators);
++	sdata->powered = false;
+ }
+ 
+ static int s6sy761_probe(struct i2c_client *client)
+@@ -462,6 +490,10 @@ static int s6sy761_probe(struct i2c_client *client)
+ 	if (err)
+ 		return err;
+ 
++	sdata->powered = true;
++	/* Keep touchscreen powered down until userspace opens the input device. */
++	s6sy761_power_off(sdata);
++
+ 	pm_runtime_enable(&client->dev);
+ 
+ 	return 0;
+@@ -502,17 +534,20 @@ static int s6sy761_resume(struct device *dev)
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 	int err;
+ 
+-	err = s6sy761_power_on(sdata);
+-	if (err)
+-		return err;
+-
+-	enable_irq(sdata->client->irq);
+-
+ 	guard(mutex)(&sdata->input->mutex);
+ 
+ 	if (!input_device_enabled(sdata->input))
+ 		return 0;
+ 
++	if (!sdata->powered) {
++		err = s6sy761_power_on(sdata);
++		if (err)
++			return err;
++
++		enable_irq(sdata->client->irq);
++		sdata->powered = true;
++	}
++
+ 	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+ 
+ 	return err;
 diff --git a/drivers/irqchip/irq-madera.c b/drivers/irqchip/irq-madera.c
 index b32982c11..8769fd100 100644
 --- a/drivers/irqchip/irq-madera.c
@@ -74,10 +171,45 @@ index 9a2432cea..80b72eb5a 100644
  };
  
 diff --git a/drivers/mfd/madera-core.c b/drivers/mfd/madera-core.c
-index 2f74a8c64..aa54210e9 100644
+index 2f74a8c64..9eccd1cdd 100644
 --- a/drivers/mfd/madera-core.c
 +++ b/drivers/mfd/madera-core.c
-@@ -365,6 +365,8 @@ static int __maybe_unused madera_runtime_suspend(struct device *dev)
+@@ -296,9 +296,18 @@ static int __maybe_unused madera_runtime_resume(struct device *dev)
+ 	if (!madera->reset_errata)
+ 		madera_enable_hard_reset(madera);
+ 
++	ret = regulator_bulk_enable(madera->num_core_supplies,
++				    madera->core_supplies);
++	if (ret) {
++		dev_err(dev, "Failed to enable core supplies: %d\n", ret);
++		return ret;
++	}
++
+ 	ret = regulator_enable(madera->dcvdd);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to enable DCVDD: %d\n", ret);
++		regulator_bulk_disable(madera->num_core_supplies,
++				       madera->core_supplies);
+ 		return ret;
+ 	}
+ 
+@@ -344,6 +353,8 @@ static int __maybe_unused madera_runtime_resume(struct device *dev)
+ 	regcache_cache_only(madera->regmap_32bit, true);
+ 	regcache_cache_only(madera->regmap, true);
+ 	regulator_disable(madera->dcvdd);
++	regulator_bulk_disable(madera->num_core_supplies,
++			       madera->core_supplies);
+ 
+ 	return ret;
+ }
+@@ -360,11 +371,15 @@ static int __maybe_unused madera_runtime_suspend(struct device *dev)
+ 	regcache_mark_dirty(madera->regmap_32bit);
+ 
+ 	regulator_disable(madera->dcvdd);
++	regulator_bulk_disable(madera->num_core_supplies,
++			       madera->core_supplies);
+ 
+ 	return 0;
  }
  
  const struct dev_pm_ops madera_pm_ops = {
@@ -86,3 +218,38 @@ index 2f74a8c64..aa54210e9 100644
  	SET_RUNTIME_PM_OPS(madera_runtime_suspend,
  			   madera_runtime_resume,
  			   NULL)
+diff --git a/sound/soc/codecs/cs35l41.c b/sound/soc/codecs/cs35l41.c
+index 5001a546a..0e0b06ca1 100644
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -1401,8 +1401,12 @@ static int cs35l41_runtime_suspend(struct device *dev)
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime suspend\n");
+ 
+-	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
++	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running) {
++		regcache_cache_only(cs35l41->regmap, true);
++		regcache_mark_dirty(cs35l41->regmap);
++		regulator_bulk_disable(CS35L41_NUM_SUPPLIES, cs35l41->supplies);
+ 		return 0;
++	}
+ 
+ 	cs35l41_enter_hibernate(dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type);
+ 
+@@ -1419,8 +1423,14 @@ static int cs35l41_runtime_resume(struct device *dev)
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime resume\n");
+ 
+-	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
+-		return 0;
++	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running) {
++		ret = regulator_bulk_enable(CS35L41_NUM_SUPPLIES,
++					    cs35l41->supplies);
++		if (ret)
++			return ret;
++		regcache_cache_only(cs35l41->regmap, false);
++		return regcache_sync(cs35l41->regmap);
++	}
+ 
+ 	regcache_cache_only(cs35l41->regmap, false);
+ 
