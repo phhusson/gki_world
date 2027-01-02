@@ -1,0 +1,20 @@
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 3f32e1bf7..7340ff2c1 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1253,7 +1253,14 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
+ 			err = -ETIMEDOUT;
+ 	} else {
+-		err = wait_for_completion_interruptible(&ctx->work);
++		/*
++		 * Use TASK_FREEZABLE so the task freezer can suspend the task
++		 * in place instead of waking it with -ERESTARTSYS and causing
++		 * userspace to re-issue the in-flight RPC (which crashes ADSP
++		 * sensorspd/frpc_dsp on resume).
++		 */
++		err = wait_for_completion_state(&ctx->work,
++						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+ 	}
+ 
+ 	if (err)
