@@ -677,6 +677,23 @@ Pass 30 (Neon offline analysis -> apps_rsc tcs-config fix + RSC_DRV_PCIE 0x010f0
   (and check Neon #3: arch_timer_shutdown CNTV_CVAL_EL0 + cluster_cl5 alone;
    Neon #4: MC1/MC2/SH2/all 24 BCMs; Neon #5: MDSS_RSCC / SPSS).
 
+Pass 31 (PMIC RTC alarm ownership check + 8-min s2idle with apps_rsc <2,3,3,0>):
+  1. Tested removing qcom,no-alarm from pmk8550_rtc (temporary boot-linux-rtcalarm.itb):
+     - rtc-pm8xxx c42d000.spmi:pmic@0:rtc@6100: error -EPERM: request_irq(22)
+     - SPMI arbitrator strictly enforces ADSP ownership of RTC alarm IRQ; cannot
+       use pmk8550_rtc wakealarm for unattended s2idle testing.
+  2. Minimal real s2idle on boot-linux-tcs-nopcie.itb (apps_rsc <2,3,3,0>,
+     adsp off, ps8830 unbound, UDC kept bound, RSC_DRV_PCIE untouched):
+     - Stayed asleep ~8 min (uptime 509.51s; cdsp asleep 508.63s), woke cleanly
+       on keyboard press.
+     - apss: 41 total (still not incrementing meaningfully during s2idle),
+       cxsd=0, aosd=0, ddr=0, ddr_stats 0xd4/0xd3/0x11=0.
+     - DDR stayed at 547 MHz for 508.07s (9,755,038,720 ticks) during s2idle!
+     - dmesg: dwc3-qcom-legacy a8f8800.usb: port-1 HS-PHY not in L2.
+  Next: Neon #3 (arch_timer_shutdown CNTV_CVAL_EL0 = ~0ULL + cluster_cl5 alone)
+  and Neon #4/#5 (remaining BCMs MC1/MC2/SH2, MDSS_RSCC, SPSS).
+
+
 
 
 
