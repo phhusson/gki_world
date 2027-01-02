@@ -184,7 +184,7 @@ if [ -d "$FBX_FW/firmware/image" ]; then
 	mkdir -p "$R/lib/firmware/$FBX_MSS_FW_DIR" \
 		 "$R/lib/firmware/ath10k/WCN3990/hw1.0" \
 		 "$R/lib/firmware/qcom"
-	for f in mba.mbn modem.mdt modem.b* wlanmdsp.mbn modemuw.jsn data.msc venus.mdt venus.b*; do
+	for f in mba.mbn modem.mdt modem.b* wlanmdsp.mbn modemuw.jsn data.msc venus.mdt venus.b* adsp.mdt adsp.b*; do
 		for p in "$FBX_FW/firmware/image"/$f; do
 			[ -e "$p" ] && cp -L "$p" "$R/lib/firmware/$FBX_MSS_FW_DIR/"
 		done
