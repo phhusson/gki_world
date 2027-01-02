@@ -1,0 +1,318 @@
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.h b/drivers/gpu/drm/msm/hdmi/hdmi.h
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.h
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.h
+@@ -47,6 +47,7 @@
+ 
+ 	void __iomem *mmio;
+ 	void __iomem *qfprom_mmio;
++	void __iomem *hdcp_mmio;
+ 	phys_addr_t mmio_phy_addr;
+ 
+ 	struct regulator_bulk_data *pwr_regs;
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.c b/drivers/gpu/drm/msm/hdmi/hdmi.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.c
+@@ -310,6 +310,10 @@
+ 		hdmi->qfprom_mmio = NULL;
+ 	}
+ 
++	hdmi->hdcp_mmio = msm_ioremap(pdev, "hdcp_physical");
++	if (IS_ERR(hdmi->hdcp_mmio))
++		hdmi->hdcp_mmio = NULL;
++
+ 	hdmi->irq = platform_get_irq(pdev, 0);
+ 	if (hdmi->irq < 0)
+ 		return hdmi->irq;
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_hdcp.c b/drivers/gpu/drm/msm/hdmi/hdmi_hdcp.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_hdcp.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_hdcp.c
+@@ -65,6 +65,8 @@
+ 	u32 aksv_lsb;
+ 	u32 aksv_msb;
+ 	bool aksv_valid;
++	bool sw_keys;
++	u32 hdcp1_app_id;
+ 	u32 ds_type;
+ 	u32 bksv_lsb;
+ 	u32 bksv_msb;
+@@ -153,6 +155,23 @@
+ 	return rc;
+ }
+ 
++static int msm_hdmi_hdcp_sec_reg_offset(u32 reg)
++{
++	switch (reg) {
++	case REG_HDMI_HDCP_RCVPORT_DATA0:  return 0x04;
++	case REG_HDMI_HDCP_RCVPORT_DATA1:  return 0x08;
++	case REG_HDMI_HDCP_RCVPORT_DATA7:  return 0x0c;
++	case REG_HDMI_HDCP_RCVPORT_DATA8:  return 0x10;
++	case REG_HDMI_HDCP_RCVPORT_DATA9:  return 0x14;
++	case REG_HDMI_HDCP_RCVPORT_DATA10: return 0x18;
++	case REG_HDMI_HDCP_RCVPORT_DATA11: return 0x1c;
++	case REG_HDMI_HDCP_RCVPORT_DATA12: return 0x20;
++	case REG_HDMI_HDCP_SHA_CTRL:       return 0x24;
++	case REG_HDMI_HDCP_SHA_DATA:       return 0x28;
++	default:                           return -1;
++	}
++}
++
+ static int msm_hdmi_hdcp_scm_wr(struct hdmi_hdcp_ctrl *hdcp_ctrl, u32 *preg,
+ 	u32 *pdata, u32 count)
+ {
+@@ -163,6 +182,17 @@
+ 
+ 	WARN_ON(!pdata || !preg || (count == 0));
+ 
++	if (hdmi->hdcp_mmio && hdcp_ctrl->sw_keys) {
++		for (i = 0; i < count; i++) {
++			int off = msm_hdmi_hdcp_sec_reg_offset(preg[i]);
++			if (off >= 0)
++				writel(pdata[i], hdmi->hdcp_mmio + off);
++			else
++				hdmi_write(hdmi, preg[i], pdata[i]);
++		}
++		return 0;
++	}
++
+ 	if (hdcp_ctrl->tz_hdcp) {
+ 		phy_addr = (u32)hdmi->mmio_phy_addr;
+ 
+@@ -255,23 +285,130 @@
+ 	return 0;
+ }
+ 
++#define HDCP1_SET_KEY_MESSAGE_ID 202
++#define HDCP1_SET_ENC_MESSAGE_ID 205
++
++static int msm_hdmi_hdcp1_ta_set_key(struct hdmi_hdcp_ctrl *hdcp_ctrl)
++{
++	struct __attribute__((packed)) {
++		u32 commandid;
++	} *req;
++	struct __attribute__((packed)) {
++		u32 commandid;
++		u32 ret;
++		u8 ksv[8];
++	} *rsp;
++	u32 app_id = 0;
++	int ret;
++
++	ret = qcom_scm_qseecom_app_get_id("hdcp1", &app_id);
++	if (ret || !app_id)
++		return ret ? ret : -ENODEV;
++
++	req = kzalloc(64, GFP_KERNEL | GFP_DMA);
++	rsp = kzalloc(64, GFP_KERNEL | GFP_DMA);
++	if (!req || !rsp) {
++		kfree(req);
++		kfree(rsp);
++		return -ENOMEM;
++	}
++
++	req->commandid = HDCP1_SET_KEY_MESSAGE_ID;
++	ret = qcom_scm_qseecom_app_send(app_id, req, 64, rsp, 64);
++	if (!ret && !rsp->ret) {
++		hdcp_ctrl->aksv_msb = ((u32)rsp->ksv[0] << 24) |
++				      ((u32)rsp->ksv[1] << 16) |
++				      ((u32)rsp->ksv[2] << 8) |
++				      (u32)rsp->ksv[3];
++		hdcp_ctrl->aksv_lsb = ((u32)rsp->ksv[4] << 24) |
++				      ((u32)rsp->ksv[5] << 16) |
++				      ((u32)rsp->ksv[6] << 8) |
++				      (u32)rsp->ksv[7];
++		hdcp_ctrl->hdcp1_app_id = app_id;
++		hdcp_ctrl->sw_keys = true;
++		pr_info("hdmi_hdcp: loaded SW keys via hdcp1 TA (app=%u)\n",
++			app_id);
++	} else {
++		pr_err("hdmi_hdcp: hdcp1 SET_KEY failed ret=%d rsp=%u\n",
++		       ret, rsp->ret);
++		ret = ret ? ret : -ENOKEY;
++	}
++
++	kfree(req);
++	kfree(rsp);
++	return ret;
++}
++
++static int msm_hdmi_hdcp1_ta_set_enc(struct hdmi_hdcp_ctrl *hdcp_ctrl, bool en)
++{
++	struct __attribute__((packed)) {
++		u32 commandid;
++		u32 enable;
++	} *req;
++	struct __attribute__((packed)) {
++		u32 commandid;
++		u32 ret;
++	} *rsp;
++	int ret;
++
++	if (!hdcp_ctrl->sw_keys || !hdcp_ctrl->hdcp1_app_id)
++		return 0;
++
++	req = kzalloc(64, GFP_KERNEL | GFP_DMA);
++	rsp = kzalloc(64, GFP_KERNEL | GFP_DMA);
++	if (!req || !rsp) {
++		kfree(req);
++		kfree(rsp);
++		return -ENOMEM;
++	}
++
++	req->commandid = HDCP1_SET_ENC_MESSAGE_ID;
++	req->enable = en ? 1 : 0;
++	ret = qcom_scm_qseecom_app_send(hdcp_ctrl->hdcp1_app_id, req, 64,
++					rsp, 64);
++	if (!ret && !rsp->ret)
++		pr_info("hdmi_hdcp: hdcp1 SET_ENC(%d) ok\n", en);
++	else
++		pr_err("hdmi_hdcp: hdcp1 SET_ENC(%d) failed ret=%d rsp=%u\n",
++		       en, ret, rsp->ret);
++
++	kfree(req);
++	kfree(rsp);
++	return ret ? ret : (rsp->ret ? -EINVAL : 0);
++}
++
++static u64 g_hdcp_sw_aksv;
++static bool g_hdcp_sw_aksv_set;
++
+ static int msm_hdmi_hdcp_read_validate_aksv(struct hdmi_hdcp_ctrl *hdcp_ctrl)
+ {
+ 	struct hdmi *hdmi = hdcp_ctrl->hdmi;
+ 
++	if (g_hdcp_sw_aksv_set) {
++		hdcp_ctrl->aksv_lsb = lower_32_bits(g_hdcp_sw_aksv);
++		hdcp_ctrl->aksv_msb = upper_32_bits(g_hdcp_sw_aksv) & 0xff;
++		hdcp_ctrl->sw_keys = true;
++		DBG("SW AKSV=%02x%08x", hdcp_ctrl->aksv_msb, hdcp_ctrl->aksv_lsb);
++		return 0;
++	}
++
+ 	/* Fetch aksv from QFPROM, this info should be public. */
+ 	hdcp_ctrl->aksv_lsb = hdmi_qfprom_read(hdmi, HDCP_KSV_LSB);
+ 	hdcp_ctrl->aksv_msb = hdmi_qfprom_read(hdmi, HDCP_KSV_MSB);
+ 
+-	/* check there are 20 ones in AKSV */
++	/* check there are 20 ones in AKSV; fallback to hdcp1 TA SW keys */
+ 	if ((hweight32(hdcp_ctrl->aksv_lsb) + hweight32(hdcp_ctrl->aksv_msb))
+ 			!= 20) {
+-		pr_err("%s: AKSV QFPROM doesn't have 20 1's, 20 0's\n",
+-			__func__);
+-		pr_err("%s: QFPROM AKSV chk failed (AKSV=%02x%08x)\n",
+-			__func__, hdcp_ctrl->aksv_msb,
+-			hdcp_ctrl->aksv_lsb);
+-		return -EINVAL;
++		if (msm_hdmi_hdcp1_ta_set_key(hdcp_ctrl) ||
++		    (hweight32(hdcp_ctrl->aksv_lsb) +
++		     hweight32(hdcp_ctrl->aksv_msb)) != 20) {
++			pr_err("%s: AKSV QFPROM doesn't have 20 1's, 20 0's\n",
++				__func__);
++			pr_err("%s: QFPROM AKSV chk failed (AKSV=%02x%08x)\n",
++				__func__, hdcp_ctrl->aksv_msb,
++				hdcp_ctrl->aksv_lsb);
++			return -EINVAL;
++		}
+ 	}
+ 	DBG("AKSV=%02x%08x", hdcp_ctrl->aksv_msb, hdcp_ctrl->aksv_lsb);
+ 
+@@ -569,6 +706,7 @@
+ 	spin_unlock_irqrestore(&hdmi->reg_lock, flags);
+ 
+ 	/* enable HDMI Encrypt */
++	msm_hdmi_hdcp1_ta_set_enc(hdcp_ctrl, true);
+ 	spin_lock_irqsave(&hdmi->reg_lock, flags);
+ 	reg_val = hdmi_read(hdmi, REG_HDMI_CTRL);
+ 	reg_val |= HDMI_CTRL_ENCRYPTED;
+@@ -617,6 +755,13 @@
+ 			return rc;
+ 	} while (1);
+ 
++	/*
++	 * 1.1_Features turned off by default.
++	 * No need to write AInfo since 1.1_Features is disabled.
++	 */
++	if (hdcp_ctrl->sw_keys)
++		hdmi_write(hdmi, REG_HDMI_HDCP_RCVPORT_DATA4, 0);
++
+ 	timeout_count = 100;
+ 	do {
+ 		link0_status = hdmi_read(hdmi, REG_HDMI_HDCP_LINK0_STATUS);
+@@ -1301,15 +1446,66 @@
+ 	}
+ }
+ 
++static struct hdmi_hdcp_ctrl *g_hdcp_ctrl;
++
++static int msm_hdmi_hdcp_sw_aksv_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	u64 aksv = 0;
++	int ret;
++
++	ret = kstrtou64(val, 16, &aksv);
++	if (ret)
++		return ret;
++	if (hweight64(aksv) != 20)
++		return -EINVAL;
++	g_hdcp_sw_aksv = aksv;
++	g_hdcp_sw_aksv_set = true;
++	pr_info("hdmi_hdcp: registered SW AKSV (20 ones)\n");
++	if (g_hdcp_ctrl) {
++		g_hdcp_ctrl->hdcp_state = HDCP_STATE_INACTIVE;
++		g_hdcp_ctrl->aksv_valid = false;
++		g_hdcp_ctrl->auth_retries = 0;
++		msm_hdmi_hdcp_on(g_hdcp_ctrl);
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops msm_hdmi_hdcp_sw_aksv_ops = {
++	.set = msm_hdmi_hdcp_sw_aksv_set,
++};
++
++module_param_cb(hdcp_sw_aksv, &msm_hdmi_hdcp_sw_aksv_ops, NULL, 0200);
++
++static int msm_hdmi_hdcp_reauth_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	if (!g_hdcp_ctrl)
++		return -ENODEV;
++	g_hdcp_ctrl->hdcp_state = HDCP_STATE_INACTIVE;
++	g_hdcp_ctrl->aksv_valid = false;
++	g_hdcp_ctrl->auth_retries = 0;
++	msm_hdmi_hdcp_on(g_hdcp_ctrl);
++	return 0;
++}
++
++static const struct kernel_param_ops msm_hdmi_hdcp_reauth_ops = {
++	.set = msm_hdmi_hdcp_reauth_set,
++};
++
++module_param_cb(hdcp_reauth, &msm_hdmi_hdcp_reauth_ops, NULL, 0200);
++
+ void msm_hdmi_hdcp_on(struct hdmi_hdcp_ctrl *hdcp_ctrl)
+ {
+ 	struct hdmi *hdmi = hdcp_ctrl->hdmi;
+ 	u32 reg_val;
+ 	unsigned long flags;
+ 
+-	if ((HDCP_STATE_INACTIVE != hdcp_ctrl->hdcp_state) ||
+-		(HDCP_STATE_NO_AKSV == hdcp_ctrl->hdcp_state)) {
+-		DBG("still active or activating or no askv. returning");
++	if (hdcp_ctrl->hdcp_state == HDCP_STATE_NO_AKSV)
++		hdcp_ctrl->hdcp_state = HDCP_STATE_INACTIVE;
++
++	if (HDCP_STATE_INACTIVE != hdcp_ctrl->hdcp_state) {
++		DBG("still active or activating. returning");
+ 		return;
+ 	}
+ 
+@@ -1416,6 +1612,8 @@
+ 	else
+ 		hdcp_ctrl->tz_hdcp = false;
+ 
++	g_hdcp_ctrl = hdcp_ctrl;
++
+ 	return hdcp_ctrl;
+ }
+ 
