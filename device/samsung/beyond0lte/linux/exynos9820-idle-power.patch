@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/boot/dts/exynos/exynos9820.dtsi b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
-index 18f2be3..c35c720 100644
+index 18f2be37..c35c7204 100644
 --- a/arch/arm64/boot/dts/exynos/exynos9820.dtsi
 +++ b/arch/arm64/boot/dts/exynos/exynos9820.dtsi
 @@ -1065,6 +1065,15 @@
@@ -117,7 +117,7 @@ index 18f2be3..c35c720 100644
  		};
  
 diff --git a/drivers/clk/samsung/clk-exynos9820.c b/drivers/clk/samsung/clk-exynos9820.c
-index 44e4bfb..55cae5f 100644
+index 44e4bfb3..55cae5f1 100644
 --- a/drivers/clk/samsung/clk-exynos9820.c
 +++ b/drivers/clk/samsung/clk-exynos9820.c
 @@ -35,6 +35,7 @@
@@ -427,6 +427,2026 @@ index 44e4bfb..55cae5f 100644
  }
  
  static const struct of_device_id exynos9820_cmu_of_match[] = {
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index 38ca190d..f7c60e72 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -498,11 +498,20 @@ static noinstr int psci_suspend_finisher(unsigned long state)
+ 	return psci_ops.cpu_suspend(power_state, pa_cpu_resume);
+ }
+ 
++u32 exynos_cpupm_get_psci_state(u32 default_state);
++u32 __weak exynos_cpupm_get_psci_state(u32 default_state)
++{
++	return default_state;
++}
++
+ int psci_cpu_suspend_enter(u32 state)
+ {
+ 	int ret;
+ 
+-	if (!psci_power_state_loses_context(state)) {
++	state = exynos_cpupm_get_psci_state(state);
++
++	if (!psci_power_state_loses_context(state) &&
++	    !(state & PSCI_0_2_POWER_STATE_AFFL_MASK)) {
+ 		struct arm_cpuidle_irq_context context;
+ 
+ 		ct_cpuidle_enter();
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index d9bdb6d9..d0b5b5d2 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -107,11 +107,21 @@
+ #define DSIM_NON_CONTINUOUS_CLKLANE	BIT(31)
+ 
+ /* DSIM_ESCMODE */
++#define DSIM_TX_ULPS_CLK_EXIT		BIT(0)
++#define DSIM_TX_ULPS_CLK		BIT(1)
++#define DSIM_TX_ULPS_DATA_EXIT		BIT(2)
++#define DSIM_TX_ULPS_DATA		BIT(3)
+ #define DSIM_TX_TRIGGER_RST		BIT(4)
+ #define DSIM_TX_LPDT_LP			BIT(6)
+ #define DSIM_CMD_LPDT_LP		BIT(7)
+ #define DSIM_FORCE_BTA			BIT(16)
+ #define DSIM_FORCE_STOP_STATE		BIT(20)
++
++/* Exynos9820 DSIM_DPHY_STATUS (0x1c) ULPS / stop-state bits */
++#define DSIM9820_DPHY_STOP_STATE_CLK	BIT(8)
++#define DSIM9820_DPHY_ULPS_CLK		BIT(9)
++#define DSIM9820_DPHY_ULPS_DATA_SHIFT	4
++#define DSIM9820_DPHY_ULPS_DATA_MASK	(0xf << DSIM9820_DPHY_ULPS_DATA_SHIFT)
+ #define DSIM_STOP_STATE_CNT(x)		(((x) & 0x7ff) << 21)
+ #define DSIM_STOP_STATE_CNT_MASK	(0x7ff << 21)
+ 
+@@ -1043,6 +1053,9 @@ static unsigned long samsung_dsim_set_external_pll(struct samsung_dsim *dsi,
+ 	union phy_configure_opts opts = { };
+ 	int ret;
+ 
++	if (dsi->phy_powered)
++		return dsi->hs_clock;
++
+ 	ret = phy_mipi_dphy_get_default_config_for_hsclk(freq, dsi->lanes,
+ 							 &opts.mipi_dphy);
+ 	if (ret < 0) {
+@@ -1412,10 +1425,10 @@ static int samsung_dsim_init_link(struct samsung_dsim *dsi)
+ 
+ 	/* Check clock and data lane state are stop state */
+ 	dev_dbg(dsi->dev, "dsim link: waiting for stop state\n");
+-	timeout = 100;
++	timeout = 1000;
+ 	do {
+ 		if (timeout-- == 0) {
+-			dev_err(dsi->dev, "waiting for bus lanes timed out\n");
++			dev_err(dsi->dev, "waiting for bus lanes timed out (%#x)\n", reg);
+ 			return -EFAULT;
+ 		}
+ 
+@@ -1424,9 +1437,14 @@ static int samsung_dsim_init_link(struct samsung_dsim *dsi)
+ 		else
+ 			reg = samsung_dsim_read(dsi, DSIM_DPHY_STATUS_REG);
+ 		if ((reg & DSIM_STOP_STATE_DAT(lanes_mask))
+-		    != DSIM_STOP_STATE_DAT(lanes_mask))
++		    != DSIM_STOP_STATE_DAT(lanes_mask)) {
++			udelay(10);
+ 			continue;
+-	} while (!(reg & (DSIM_STOP_STATE_CLK | DSIM_TX_READY_HS_CLK)));
++		}
++		if (reg & (DSIM_STOP_STATE_CLK | DSIM_TX_READY_HS_CLK))
++			break;
++		udelay(10);
++	} while (1);
+ 	dev_dbg(dsi->dev, "dsim link: stop state ok (%#x)\n", reg);
+ 
+ 	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
+@@ -2107,6 +2125,25 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ 	if (dsi->state & DSIM_STATE_INITIALIZED)
+ 		return 0;
+ 
++	/*
++	 * On Exynos9820 the MIPI D-PHY provides the word clock needed for
++	 * DSIM_SWRST_REG to complete; writing SWRST while the external D-PHY
++	 * is powered off / PMU-isolated stalls the APB bus on unblank.
++	 * Bring up the external D-PHY before issuing the DSIM soft reset.
++	 */
++	if (driver_data->has_external_phy && !dsi->phy_powered) {
++		unsigned long target_clk;
++
++		if (dsi->burst_clk_rate)
++			target_clk = dsi->burst_clk_rate;
++		else
++			target_clk = DIV_ROUND_UP(dsi->mode.clock * 1000UL *
++				mipi_dsi_pixel_format_to_bpp(dsi->format),
++				dsi->lanes);
++		if (!samsung_dsim_set_external_pll(dsi, target_clk))
++			return -EFAULT;
++	}
++
+ 	dev_dbg(dsi->dev, "dsim init: reset\n");
+ 	samsung_dsim_reset(dsi);
+ 	dev_dbg(dsi->dev, "dsim init: reset done\n");
+@@ -2183,6 +2220,11 @@ static void samsung_dsim_atomic_pre_enable(struct drm_bridge *bridge,
+ 		dev_err(dsi->dev, "failed to enable DSI device.\n");
+ 		return;
+ 	}
++	/*
++	 * Drop the boot-time runtime-PM forbid now that DECON takeover has
++	 * stopped S-Boot's scanout and this enable path holds a live ref.
++	 */
++	pm_runtime_allow(dsi->dev);
+ 	dev_dbg(dsi->dev, "dsim: runtime resumed\n");
+ 
+ 	dsi->state |= DSIM_STATE_ENABLED;
+@@ -2228,6 +2270,197 @@ static void samsung_dsim_atomic_enable(struct drm_bridge *bridge,
+ 	dsi->state |= DSIM_STATE_VIDOUT_AVAILABLE;
+ }
+ 
++static int samsung_dsim_enter_hiber_locked(struct samsung_dsim *dsi)
++{
++	const struct samsung_dsim_driver_data *driver_data = dsi->driver_data;
++	u32 lane_mask = BIT(dsi->lanes) - 1;
++	u32 reg, val;
++	int ret;
++
++	if (dsi->hibernated || keep_dsim ||
++	    dsi->plat_data->hw_type != DSIM_TYPE_EXYNOS9820 ||
++	    !(dsi->state & DSIM_STATE_VIDOUT_AVAILABLE))
++		return 0;
++
++	/* Allow any in-flight asynchronous DCS write to drain from TX FIFO */
++	usleep_range(1000, 1500);
++
++	/* 1. Switch clock lane from HS to LP stop state */
++	reg = samsung_dsim_read(dsi, DSIM_CLKCTRL_REG);
++	reg &= ~BIT(driver_data->tx_req_hsclk_bit);
++	samsung_dsim_write(dsi, DSIM_CLKCTRL_REG, reg);
++
++	ret = read_poll_timeout(samsung_dsim_read, val,
++				val & DSIM9820_DPHY_STOP_STATE_CLK,
++				10, 10000, false, dsi, DSIM_DPHY_STATUS_REG);
++	if (ret)
++		dev_warn(dsi->dev, "dsim hiber: clk stop-state timeout (%#x)\n", val);
++
++	/* 2. Enter ULPS on clock + data lanes (vendor dsim_reg_set_smddi_ulps) */
++	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
++	reg |= DSIM_TX_ULPS_CLK | DSIM_TX_ULPS_DATA;
++	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, reg);
++
++	ret = read_poll_timeout(samsung_dsim_read, val,
++				(val & DSIM9820_DPHY_ULPS_CLK) &&
++				(((val & DSIM9820_DPHY_ULPS_DATA_MASK) >>
++				  DSIM9820_DPHY_ULPS_DATA_SHIFT) == lane_mask),
++				10, 10000, false, dsi, DSIM_DPHY_STATUS_REG);
++	if (ret)
++		dev_warn(dsi->dev, "dsim hiber: ULPS enter timeout (%#x)\n", val);
++
++	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
++	reg &= ~(DSIM_TX_ULPS_CLK | DSIM_TX_ULPS_DATA);
++	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, reg);
++
++	/* 3. Take DSIM out of standby and runtime-suspend DSIM + external D-PHY */
++	samsung_dsim_set_display_enable(dsi, false);
++	dsi->hibernated = true;
++	pm_runtime_put_sync(dsi->dev);
++
++	return 0;
++}
++
++static int samsung_dsim_exit_hiber_locked(struct samsung_dsim *dsi)
++{
++	const struct samsung_dsim_driver_data *driver_data = dsi->driver_data;
++	u32 lane_mask = BIT(dsi->lanes) - 1;
++	unsigned long saved_hs_clk;
++	u32 reg, val;
++	int ret;
++
++	if (!dsi->hibernated)
++		return 0;
++
++	saved_hs_clk = dsi->hs_clock ?: dsi->burst_clk_rate;
++
++	ret = pm_runtime_resume_and_get(dsi->dev);
++	if (ret < 0) {
++		dev_err(dsi->dev, "dsim hiber: runtime resume failed: %d\n", ret);
++		return ret;
++	}
++
++	/* Bring external D-PHY back at the active link rate (preserves shadow hops) */
++	if (driver_data->has_external_phy && !dsi->phy_powered && saved_hs_clk) {
++		if (!samsung_dsim_set_external_pll(dsi, saved_hs_clk)) {
++			pm_runtime_put_sync(dsi->dev);
++			return -EFAULT;
++		}
++	}
++
++	ret = samsung_dsim_init(dsi);
++	if (ret) {
++		pm_runtime_put_sync(dsi->dev);
++		return ret;
++	}
++
++	samsung_dsim_set_display_mode(dsi);
++
++	/*
++	 * SMDDI ULPS exit after pd_dpu power-cycle (vendor dsim_reg_set_smddi_ulps):
++	 * re-sync DSIM's internal ULPS FSM with the sleeping panel by asserting
++	 * ULPS enter -> wait -> ULPS exit -> wait -> Twakeup >= 1 ms -> clear.
++	 */
++	reg = samsung_dsim_read(dsi, DSIM_CLKCTRL_REG);
++	reg &= ~BIT(driver_data->tx_req_hsclk_bit);
++	samsung_dsim_write(dsi, DSIM_CLKCTRL_REG, reg);
++
++	read_poll_timeout(samsung_dsim_read, val,
++			  val & DSIM9820_DPHY_STOP_STATE_CLK,
++			  10, 10000, false, dsi, DSIM_DPHY_STATUS_REG);
++
++	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
++	reg |= DSIM_TX_ULPS_CLK | DSIM_TX_ULPS_DATA;
++	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, reg);
++
++	ret = read_poll_timeout(samsung_dsim_read, val,
++				(val & DSIM9820_DPHY_ULPS_CLK) &&
++				(((val & DSIM9820_DPHY_ULPS_DATA_MASK) >>
++				  DSIM9820_DPHY_ULPS_DATA_SHIFT) == lane_mask),
++				10, 10000, false, dsi, DSIM_DPHY_STATUS_REG);
++	if (ret)
++		dev_warn(dsi->dev, "dsim hiber: exit re-enter ULPS timeout (%#x)\n", val);
++
++	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
++	reg |= DSIM_TX_ULPS_CLK_EXIT | DSIM_TX_ULPS_DATA_EXIT;
++	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, reg);
++
++	ret = read_poll_timeout(samsung_dsim_read, val,
++				!(val & (DSIM9820_DPHY_ULPS_CLK |
++					 DSIM9820_DPHY_ULPS_DATA_MASK)),
++				10, 10000, false, dsi, DSIM_DPHY_STATUS_REG);
++	if (ret)
++		dev_warn(dsi->dev, "dsim hiber: ULPS exit timeout (%#x)\n", val);
++
++	/* MIPI D-PHY Twakeup >= 1 ms in MARK-1 state */
++	usleep_range(1000, 1200);
++
++	reg = samsung_dsim_read(dsi, DSIM_ESCMODE_REG);
++	reg &= ~(DSIM_TX_ULPS_CLK | DSIM_TX_ULPS_DATA |
++		 DSIM_TX_ULPS_CLK_EXIT | DSIM_TX_ULPS_DATA_EXIT);
++	samsung_dsim_write(dsi, DSIM_ESCMODE_REG, reg);
++
++	reg = samsung_dsim_read(dsi, DSIM_CLKCTRL_REG);
++	reg |= BIT(driver_data->tx_req_hsclk_bit);
++	samsung_dsim_write(dsi, DSIM_CLKCTRL_REG, reg);
++
++	samsung_dsim_set_display_enable(dsi, true);
++	dsi->hibernated = false;
++
++	return 0;
++}
++
++static const struct drm_bridge_funcs samsung_dsim_bridge_funcs;
++
++static void samsung_dsim_hiber_reenter_work_fn(struct work_struct *work)
++{
++	struct samsung_dsim *dsi =
++		container_of(work, struct samsung_dsim, hiber_reenter_work.work);
++
++	mutex_lock(&dsi->hiber_lock);
++	if (dsi->hiber_owner_decon && !dsi->hibernated)
++		samsung_dsim_enter_hiber_locked(dsi);
++	mutex_unlock(&dsi->hiber_lock);
++}
++
++int samsung_dsim_enter_hiber(struct drm_bridge *bridge)
++{
++	struct samsung_dsim *dsi;
++	int ret;
++
++	if (!bridge || bridge->funcs != &samsung_dsim_bridge_funcs)
++		return 0;
++
++	dsi = bridge_to_dsi(bridge);
++	cancel_delayed_work_sync(&dsi->hiber_reenter_work);
++	mutex_lock(&dsi->hiber_lock);
++	dsi->hiber_owner_decon = true;
++	ret = samsung_dsim_enter_hiber_locked(dsi);
++	mutex_unlock(&dsi->hiber_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(samsung_dsim_enter_hiber);
++
++int samsung_dsim_exit_hiber(struct drm_bridge *bridge)
++{
++	struct samsung_dsim *dsi;
++	int ret;
++
++	if (!bridge || bridge->funcs != &samsung_dsim_bridge_funcs)
++		return 0;
++
++	dsi = bridge_to_dsi(bridge);
++	cancel_delayed_work_sync(&dsi->hiber_reenter_work);
++	mutex_lock(&dsi->hiber_lock);
++	dsi->hiber_owner_decon = false;
++	ret = samsung_dsim_exit_hiber_locked(dsi);
++	mutex_unlock(&dsi->hiber_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(samsung_dsim_exit_hiber);
++
+ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+ 					struct drm_atomic_state *state)
+ {
+@@ -2236,6 +2469,14 @@ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+ 	if (!(dsi->state & DSIM_STATE_ENABLED))
+ 		return;
+ 
++	/* Wake DSIM out of hibernation so panel disable/unprepare DCS cmds work */
++	cancel_delayed_work_sync(&dsi->hiber_reenter_work);
++	mutex_lock(&dsi->hiber_lock);
++	dsi->hiber_owner_decon = false;
++	if (dsi->hibernated)
++		samsung_dsim_exit_hiber_locked(dsi);
++	mutex_unlock(&dsi->hiber_lock);
++
+ 	if (!keep_dsim)
+ 		samsung_dsim_set_display_enable(dsi, false);
+ 	dsi->state &= ~DSIM_STATE_VIDOUT_AVAILABLE;
+@@ -2620,14 +2861,25 @@ static ssize_t samsung_dsim_host_transfer(struct mipi_dsi_host *host,
+ {
+ 	struct samsung_dsim *dsi = host_to_dsi(host);
+ 	struct samsung_dsim_transfer xfer;
++	bool reenter_hiber = false;
+ 	int ret;
+ 
+ 	if (!(dsi->state & DSIM_STATE_ENABLED))
+ 		return -EINVAL;
+ 
++	mutex_lock(&dsi->hiber_lock);
++	if (dsi->hibernated) {
++		ret = samsung_dsim_exit_hiber_locked(dsi);
++		if (ret) {
++			mutex_unlock(&dsi->hiber_lock);
++			return ret;
++		}
++	}
++	reenter_hiber = dsi->hiber_owner_decon;
++
+ 	ret = samsung_dsim_init(dsi);
+ 	if (ret)
+-		return ret;
++		goto out_unlock;
+ 
+ 	if (msg->rx_len && (msg->type == MIPI_DSI_DCS_READ ||
+ 			    msg->type == MIPI_DSI_GENERIC_READ_REQUEST_0_PARAM ||
+@@ -2635,18 +2887,24 @@ static ssize_t samsung_dsim_host_transfer(struct mipi_dsi_host *host,
+ 			    msg->type == MIPI_DSI_GENERIC_READ_REQUEST_2_PARAM)) {
+ 		ret = samsung_dsim_set_max_return_size(dsi, msg->rx_len);
+ 		if (ret)
+-			return ret;
++			goto out_unlock;
+ 	}
+ 
+ 	ret = mipi_dsi_create_packet(&xfer.packet, msg);
+ 	if (ret < 0)
+-		return ret;
++		goto out_unlock;
+ 
+ 	xfer.rx_len = msg->rx_len;
+ 	xfer.rx_payload = msg->rx_buf;
+ 	xfer.flags = msg->flags;
+ 
+ 	ret = samsung_dsim_transfer(dsi, &xfer);
++
++out_unlock:
++	if (reenter_hiber)
++		mod_delayed_work(system_wq, &dsi->hiber_reenter_work,
++				 msecs_to_jiffies(200));
++	mutex_unlock(&dsi->hiber_lock);
+ 	return (ret < 0) ? ret : xfer.rx_done;
+ }
+ 
+@@ -3022,6 +3280,11 @@ int samsung_dsim_probe(struct platform_device *pdev)
+ 	debugfs_create_file("dsim_sdw_upd", 0600, NULL, dsi,
+ 			    &dsim_sdw_upd_fops);
+ 
++	mutex_init(&dsi->hiber_lock);
++	INIT_DELAYED_WORK(&dsi->hiber_reenter_work,
++			  samsung_dsim_hiber_reenter_work_fn);
++	pm_suspend_ignore_children(dev, true);
++	pm_runtime_forbid(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	dsi->bridge.of_node = dev->of_node;
+@@ -3039,19 +3302,6 @@ int samsung_dsim_probe(struct platform_device *pdev)
+ 			goto err_disable_runtime;
+ 	}
+ 
+-	/*
+-	 * Bring-up: hold the DSIM (and thus pd_dpu) on from probe.
+-	 * samsung_dsim_resume() on this variant only enables the
+-	 * regulators and bus clock (the external PHY is powered from
+-	 * set_external_pll, not resume), and without it the APB clock
+-	 * gates off as soon as the DECON stops during a takeover
+-	 * modeset, hanging the first DSIM register access after it
+-	 * (the brightness write in panel enable).
+-	 */
+-	ret = pm_runtime_resume_and_get(dev);
+-	if (ret)
+-		goto err_disable_runtime;
+-
+ 	return 0;
+ 
+ err_disable_runtime:
+@@ -3065,7 +3315,8 @@ void samsung_dsim_remove(struct platform_device *pdev)
+ {
+ 	struct samsung_dsim *dsi = platform_get_drvdata(pdev);
+ 
+-	pm_runtime_put(&pdev->dev);
++	cancel_delayed_work_sync(&dsi->hiber_reenter_work);
++	pm_runtime_allow(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 
+ 	if (dsi->plat_data->host_ops && dsi->plat_data->host_ops->unregister_host)
+diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
+index 14f58f16..d432f609 100644
+--- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
+@@ -112,6 +112,12 @@ struct exynos9820_decon {
+ 	spinlock_t trig_lock;
+ 	bool vblank_enabled;
+ 	bool trig_armed;
++	struct mutex hiber_lock;
++	struct delayed_work hiber_work;
++	struct work_struct hiber_wake_work;
++	bool hibernated;
++	unsigned long hiber_enter_cnt;
++	unsigned long hiber_exit_cnt;
+ 	int irq;
+ 	int te_irq;
+ 	unsigned long te_count;
+@@ -129,6 +135,14 @@ static bool keep_decon;
+ module_param(keep_decon, bool, 0644);
+ MODULE_PARM_DESC(keep_decon, "bring-up: leave the bootloader's scanout untouched");
+ 
++static bool dpu_hiber = true;
++module_param(dpu_hiber, bool, 0644);
++MODULE_PARM_DESC(dpu_hiber, "power-gate DPU/DSIM/D-PHY during command-mode Auto-PSR idle");
++
++static unsigned int dpu_hiber_delay_ms = 200;
++module_param(dpu_hiber_delay_ms, uint, 0644);
++MODULE_PARM_DESC(dpu_hiber_delay_ms, "idle delay in ms before entering DPU hibernation");
++
+ static void decon_write_mask(struct exynos9820_decon *decon, u32 reg, u32 val,
+ 			     u32 mask)
+ {
+@@ -1330,10 +1344,20 @@ static void decon_stop(struct exynos9820_decon *decon)
+ 		if (ret)
+ 			dev_warn(decon->dev, "decon_stop: force stop still busy (0x%x)\n", val);
+ 	} else {
+-		dev_info(decon->dev, "decon_stop: clean idle (before=0x%x after=0x%x)\n",
+-			 before, val);
++		dev_dbg(decon->dev, "decon_stop: clean idle (before=0x%x after=0x%x)\n",
++			before, val);
++		/*
++		 * If DECON was mid-frame, allow OUTFIFO/IDMA/DSIM to drain
++		 * before resetting DECON and releasing QACTIVE.
++		 */
++		if (!(before & DECON_GLOBAL_CONTROL_IDLE_STATUS))
++			usleep_range(5000, 6000);
+ 	}
+ 
++	decon_write_mask(decon, DECON_GLOBAL_CONTROL, 0,
++			 DECON_GLOBAL_CONTROL_DECON_EN |
++			 DECON_GLOBAL_CONTROL_DECON_EN_F);
++
+ 	writel(0, decon->regs + DECON_INTERRUPT_ENABLE);
+ 	writel(~0, decon->regs + DECON_INTERRUPT_PENDING);
+ 
+@@ -1349,11 +1373,175 @@ static void decon_stop(struct exynos9820_decon *decon)
+ 			       10, 10000))
+ 		dev_warn(decon->dev, "decon_stop: SRESET did not clear (0x%x)\n", val);
+ 	else
+-		dev_info(decon->dev, "decon_stop: SRESET done (global=0x%x)\n", val);
++		dev_dbg(decon->dev, "decon_stop: SRESET done (global=0x%x)\n", val);
+ }
+ 
+ /* ------------------------------------------------------------- KMS pipe */
+ 
++static void decon_update_plane(struct exynos_drm_crtc *crtc,
++			       struct exynos_drm_plane *plane);
++
++static void decon_start_scanout(struct exynos9820_decon *decon)
++{
++	struct exynos_drm_crtc *crtc = decon->crtc;
++	u32 new_en = 0;
++	u32 req = DECON_SHADOW_REG_UPDATE_REQ_GLOBAL | decon->win_dirty;
++	u32 i, val;
++	unsigned long flags;
++
++	for (i = 0; i < DECON_WINDOWS_NR; i++) {
++		struct drm_plane *p = &decon->planes[i].base;
++
++		if (decon->plane_win[i] < 0 && decon->dpp_regs[i] &&
++		    p->state && p->state->crtc == &crtc->base &&
++		    p->state->fb)
++			decon_update_plane(crtc, &decon->planes[i]);
++	}
++	req |= decon->win_dirty;
++
++	for (i = 0; i < DECON_WINDOWS_NR; i++) {
++		if (decon->plane_win[i] >= 0) {
++			new_en |= DECON_WIN_EN_F(decon->plane_win[i]);
++			req |= DECON_SHADOW_REG_UPDATE_REQ_WIN(
++					decon->plane_win[i]);
++		}
++	}
++	writel(new_en, decon->regs + DECON_DATA_PATH_CONTROL_0);
++	decon->win_dirty = 0;
++
++	decon_write_mask(decon, DECON_GLOBAL_CONTROL,
++			 DECON_GLOBAL_CONTROL_DECON_EN |
++			 DECON_GLOBAL_CONTROL_DECON_EN_F,
++			 DECON_GLOBAL_CONTROL_DECON_EN |
++			 DECON_GLOBAL_CONTROL_DECON_EN_F);
++	writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
++
++	spin_lock_irqsave(&decon->trig_lock, flags);
++	decon_arm_trigger_locked(decon, true);
++	spin_unlock_irqrestore(&decon->trig_lock, flags);
++
++	if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
++			       val & DECON_GLOBAL_CONTROL_RUN_STATUS,
++			       100, DECON_RUN_TIMEOUT_US))
++		dev_dbg(decon->dev, "command-mode DECON did not report run\n");
++
++	decon->started = true;
++}
++
++static void decon_program_hw(struct exynos9820_decon *decon,
++			     const struct drm_display_mode *mode)
++{
++	decon_write_mask(decon, DECON_GLOBAL_CONTROL,
++			 DECON_GLOBAL_CONTROL_OPERATION_MODE_CMD,
++			 DECON_GLOBAL_CONTROL_OPERATION_MODE_CMD);
++
++	decon_setup_output(decon, mode);
++	decon_idma_init(decon);
++	decon_setup_window(decon, mode);
++
++	writel(~0, decon->regs + DECON_INTERRUPT_PENDING);
++	writel(~0, decon->regs + DECON_EXTRA_INTERRUPT_PENDING);
++	writel(DECON_INT_EN | DECON_FRAME_DONE_INT_EN,
++	       decon->regs + DECON_INTERRUPT_ENABLE);
++}
++
++static void decon_hiber_schedule(struct exynos9820_decon *decon)
++{
++	if (!dpu_hiber || keep_decon || !decon->enabled || !decon->started)
++		return;
++
++	mod_delayed_work(system_wq, &decon->hiber_work,
++			 msecs_to_jiffies(dpu_hiber_delay_ms));
++}
++
++static void decon_hiber_work_fn(struct work_struct *work)
++{
++	struct exynos9820_decon *decon =
++		container_of(work, struct exynos9820_decon, hiber_work.work);
++	unsigned long flags;
++	bool busy;
++
++	mutex_lock(&decon->hiber_lock);
++
++	spin_lock_irqsave(&decon->trig_lock, flags);
++	busy = !dpu_hiber || keep_decon || !decon->enabled || !decon->started ||
++	       decon->hibernated || decon->vblank_enabled || decon->trig_armed ||
++	       decon->paused;
++	spin_unlock_irqrestore(&decon->trig_lock, flags);
++	if (busy) {
++		mutex_unlock(&decon->hiber_lock);
++		return;
++	}
++
++	/* Ensure DECON has finished draining the last Auto-PSR frame */
++	if (readl(decon->regs + DECON_SHADOW_REG_UPDATE_REQ) ||
++	    !(readl(decon->regs + DECON_GLOBAL_CONTROL) &
++	      DECON_GLOBAL_CONTROL_IDLE_STATUS)) {
++		mutex_unlock(&decon->hiber_lock);
++		decon_hiber_schedule(decon);
++		return;
++	}
++
++	disable_irq(decon->irq);
++	decon_stop(decon);
++	samsung_dsim_enter_hiber(decon->bridge);
++	pm_runtime_put_sync(decon->dev);
++
++	decon->started = false;
++	for (unsigned int i = 0; i < DECON_WINDOWS_NR; i++)
++		decon->plane_win[i] = -1;
++	decon->win_dirty = 0;
++	WRITE_ONCE(decon->hibernated, true);
++	decon->hiber_enter_cnt++;
++
++	mutex_unlock(&decon->hiber_lock);
++}
++
++static void decon_exit_hiber(struct exynos9820_decon *decon, bool restart_if_vblank)
++{
++	const struct drm_display_mode *mode;
++	int ret;
++
++	cancel_delayed_work_sync(&decon->hiber_work);
++
++	mutex_lock(&decon->hiber_lock);
++	if (!decon->hibernated || !decon->enabled) {
++		mutex_unlock(&decon->hiber_lock);
++		return;
++	}
++
++	ret = pm_runtime_resume_and_get(decon->dev);
++	if (ret < 0) {
++		dev_err(decon->dev, "decon hiber: runtime resume failed: %d\n", ret);
++		mutex_unlock(&decon->hiber_lock);
++		return;
++	}
++
++	ret = samsung_dsim_exit_hiber(decon->bridge);
++	if (ret)
++		dev_err(decon->dev, "decon hiber: dsim exit failed: %d\n", ret);
++
++	mode = &decon->crtc->base.state->adjusted_mode;
++	decon_program_hw(decon, mode);
++	enable_irq(decon->irq);
++
++	WRITE_ONCE(decon->hibernated, false);
++	decon->hiber_exit_cnt++;
++
++	if (restart_if_vblank && READ_ONCE(decon->vblank_enabled))
++		decon_start_scanout(decon);
++
++	mutex_unlock(&decon->hiber_lock);
++}
++
++static void decon_hiber_wake_work_fn(struct work_struct *work)
++{
++	struct exynos9820_decon *decon =
++		container_of(work, struct exynos9820_decon, hiber_wake_work);
++
++	decon_exit_hiber(decon, true);
++}
++
+ /* ----------------------------------------------------------------- CRTC */
+ 
+ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+@@ -1401,6 +1589,19 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	decon_stop(decon);
+ 	dev_dbg(decon->dev, "decon stage: stopped\n");
+ 
++	/*
++	 * S-Boot's scanout is now stopped and decon itself holds a runtime PM
++	 * reference on pd_dpu and cmu_dpu; drop the boot-time holds so blanking
++	 * can cleanly suspend cmu_dpu and power off pd_dpu.
++	 */
++	{
++		extern void exynos_pd_clear_always_on(struct device *dev);
++		extern void exynos9820_cmu_dpu_allow_suspend(void);
++
++		exynos_pd_clear_always_on(decon->dev);
++		exynos9820_cmu_dpu_allow_suspend();
++	}
++
+ 	/*
+ 	 * This panel is command mode.  Left in video mode the block expects
+ 	 * the DDI to provide the frame timing and never raises frame-done;
+@@ -1450,6 +1651,25 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	dev_dbg(decon->dev, "decon stage: irq unmasked\n");
+ }
+ 
++static void decon_pre_disable(struct exynos_drm_crtc *crtc)
++{
++	struct exynos9820_decon *decon = crtc->ctx;
++	unsigned long flags;
++
++	if (!decon->enabled || keep_decon)
++		return;
++
++	decon_exit_hiber(decon, false);
++
++	spin_lock_irqsave(&decon->trig_lock, flags);
++	decon->vblank_enabled = false;
++	decon_arm_trigger_locked(decon, false);
++	spin_unlock_irqrestore(&decon->trig_lock, flags);
++
++	decon_stop(decon);
++	decon->started = false;
++}
++
+ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+ {
+ 	struct exynos9820_decon *decon = crtc->ctx;
+@@ -1468,34 +1688,50 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+ 		return;
+ 	}
+ 
++	decon_exit_hiber(decon, false);
++	cancel_work_sync(&decon->hiber_wake_work);
++
++	bool need_stop = decon->started;
++
+ 	disable_irq(decon->irq);
+ 	decon->enabled = false;
+ 	decon->started = false;
+ 	decon->vblank_enabled = false;
+ 	decon->trig_armed = false;
+ 	decon->cur_vrefresh = 0;
++	for (unsigned int i = 0; i < DECON_WINDOWS_NR; i++)
++		decon->plane_win[i] = -1;
+ 
+-	decon_stop(decon);
+-	pm_runtime_put(decon->dev);
++	if (need_stop)
++		decon_stop(decon);
++	pm_runtime_put_sync(decon->dev);
+ }
+ 
+ static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
+ {
+ 	struct exynos9820_decon *decon = crtc->ctx;
+ 	unsigned long flags;
++	bool need_wake = false;
+ 
+ 	if (!decon->enabled)
+ 		return -EPERM;
+ 
+-	decon_write_mask(decon, DECON_INTERRUPT_ENABLE,
+-			 DECON_FRAME_DONE_INT_EN, DECON_FRAME_DONE_INT_EN);
+-
+ 	spin_lock_irqsave(&decon->trig_lock, flags);
+ 	decon->vblank_enabled = true;
+-	if (decon->started)
+-		decon_arm_trigger_locked(decon, true);
++	if (READ_ONCE(decon->hibernated)) {
++		need_wake = true;
++	} else {
++		decon_write_mask(decon, DECON_INTERRUPT_ENABLE,
++				 DECON_FRAME_DONE_INT_EN,
++				 DECON_FRAME_DONE_INT_EN);
++		if (decon->started)
++			decon_arm_trigger_locked(decon, true);
++	}
+ 	spin_unlock_irqrestore(&decon->trig_lock, flags);
+ 
++	if (need_wake)
++		schedule_work(&decon->hiber_wake_work);
++
+ 	return 0;
+ }
+ 
+@@ -1503,6 +1739,7 @@ static void decon_disable_vblank(struct exynos_drm_crtc *crtc)
+ {
+ 	struct exynos9820_decon *decon = crtc->ctx;
+ 	unsigned long flags;
++	bool idle;
+ 
+ 	/*
+ 	 * Keep DECON_FRAME_DONE_INT_EN unmasked while DECON is enabled so any
+@@ -1513,7 +1750,11 @@ static void decon_disable_vblank(struct exynos_drm_crtc *crtc)
+ 	 */
+ 	spin_lock_irqsave(&decon->trig_lock, flags);
+ 	decon->vblank_enabled = false;
++	idle = !decon->trig_armed && !READ_ONCE(decon->hibernated);
+ 	spin_unlock_irqrestore(&decon->trig_lock, flags);
++
++	if (idle)
++		decon_hiber_schedule(decon);
+ }
+ 
+ static void decon_update_plane(struct exynos_drm_crtc *crtc,
+@@ -1531,6 +1772,9 @@ static void decon_update_plane(struct exynos_drm_crtc *crtc,
+ 	    win >= DECON_WINDOWS_NR)
+ 		return;
+ 
++	if (READ_ONCE(decon->hibernated))
++		decon_exit_hiber(decon, false);
++
+ 	decon_idma_setup(decon, ch_idx, state);
+ 	decon_setup_win_blend(decon, win, state);
+ 
+@@ -1558,6 +1802,9 @@ static void decon_disable_plane(struct exynos_drm_crtc *crtc,
+ 	if (!decon->enabled || ch_idx >= DECON_WINDOWS_NR)
+ 		return;
+ 
++	if (READ_ONCE(decon->hibernated))
++		decon_exit_hiber(decon, false);
++
+ 	if (decon->plane_win[ch_idx] >= 0) {
+ 		decon->win_dirty |= DECON_SHADOW_REG_UPDATE_REQ_WIN(
+ 					decon->plane_win[ch_idx]);
+@@ -1571,6 +1818,30 @@ module_param(no_scanout, bool, 0644);
+ MODULE_PARM_DESC(no_scanout, "bring-up: leave the DECON stopped after modeset");
+ 
+ 
++static void decon_update_vrefresh(struct exynos_drm_crtc *crtc)
++{
++	struct exynos9820_decon *decon = crtc->ctx;
++	unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
++	int vb;
++
++	if (!vr || vr == decon->cur_vrefresh)
++		return;
++
++	decon->cur_vrefresh = vr;
++	drm_calc_timestamping_constants(&crtc->base,
++					&crtc->base.state->adjusted_mode);
++
++	/*
++	 * Shadow PLL hopping latches on a live frame boundary.  Hold a vblank
++	 * reference so command-mode PSR does not disarm HW_TRIG_EN while
++	 * DSIM_OPTION_SUITE UPDT_EN is active.
++	 */
++	vb = drm_crtc_vblank_get(&crtc->base);
++	samsung_dsim_update_vrefresh(decon->bridge, vr);
++	if (!vb)
++		drm_crtc_vblank_put(&crtc->base);
++}
++
+ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ {
+ 	struct exynos9820_decon *decon = crtc->ctx;
+@@ -1608,6 +1879,8 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 		return;
+ 	}
+ 
++	decon_exit_hiber(decon, false);
++
+ 	/*
+ 	 * drm_atomic_helper_commit_tail_rpm() runs commit_modeset_enables()
+ 	 * before commit_planes(), so this is the first point at which the
+@@ -1622,49 +1895,9 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 	 * IDMA0 BASE_ADDR_Y still at 0x0, causing a SysMMU fault storm.
+ 	 */
+ 	if (!decon->started) {
+-		u32 new_en = 0;
+-		u32 req = DECON_SHADOW_REG_UPDATE_REQ_GLOBAL | decon->win_dirty;
+-		u32 i;
+-
+-		for (i = 0; i < DECON_WINDOWS_NR; i++) {
+-			if (decon->plane_win[i] >= 0) {
+-				new_en |= DECON_WIN_EN_F(decon->plane_win[i]);
+-				req |= DECON_SHADOW_REG_UPDATE_REQ_WIN(
+-						decon->plane_win[i]);
+-			}
+-		}
+-		writel(new_en, decon->regs + DECON_DATA_PATH_CONTROL_0);
+-		decon->win_dirty = 0;
+-
+-		decon_write_mask(decon, DECON_GLOBAL_CONTROL,
+-				 DECON_GLOBAL_CONTROL_DECON_EN |
+-				 DECON_GLOBAL_CONTROL_DECON_EN_F,
+-				 DECON_GLOBAL_CONTROL_DECON_EN |
+-				 DECON_GLOBAL_CONTROL_DECON_EN_F);
+-		{
+-			unsigned long flags;
+-
+-			spin_lock_irqsave(&decon->trig_lock, flags);
+-			decon_arm_trigger_locked(decon, true);
+-			spin_unlock_irqrestore(&decon->trig_lock, flags);
+-		}
+-		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
+-
+-		if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
+-				       val & DECON_GLOBAL_CONTROL_RUN_STATUS,
+-				       100, DECON_RUN_TIMEOUT_US))
+-			dev_dbg(decon->dev, "command-mode DECON did not report run\n");
+-
+-		decon->started = true;
++		decon_start_scanout(decon);
+ 		exynos_crtc_handle_event(crtc);
+-		{
+-			unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
+-
+-			if (vr && vr != decon->cur_vrefresh) {
+-				decon->cur_vrefresh = vr;
+-				samsung_dsim_update_vrefresh(decon->bridge, vr);
+-			}
+-		}
++		decon_update_vrefresh(crtc);
+ 		return;
+ 	}
+ 
+@@ -1717,17 +1950,7 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
+ 	}
+ 
+ 	exynos_crtc_handle_event(crtc);
+-
+-	{
+-		unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
+-
+-		if (vr && vr != decon->cur_vrefresh) {
+-			decon->cur_vrefresh = vr;
+-			drm_calc_timestamping_constants(
+-				&crtc->base, &crtc->base.state->adjusted_mode);
+-			samsung_dsim_update_vrefresh(decon->bridge, vr);
+-		}
+-	}
++	decon_update_vrefresh(crtc);
+ }
+ 
+ static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
+@@ -1792,6 +2015,7 @@ static int decon_atomic_check(struct exynos_drm_crtc *crtc,
+ 
+ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
+ 	.atomic_enable		= decon_atomic_enable,
++	.pre_disable		= decon_pre_disable,
+ 	.atomic_disable		= decon_atomic_disable,
+ 	.atomic_check		= decon_atomic_check,
+ 	.enable_vblank		= decon_enable_vblank,
+@@ -1887,13 +2111,13 @@ static irqreturn_t decon_irq(int irq, void *data)
+ 
+ 	if (status & DECON_FRAME_DONE_INT_PEND) {
+ 		unsigned long flags;
++		bool enter_psr = false;
+ 
+ 		/*
+ 		 * On-demand command-mode PSR: HW_TRIG_EN self-clears on each
+ 		 * frame start.  Re-arm only while vblank is actively enabled
+ 		 * or a shadow update is pending; otherwise disarm the trigger
+-		 * so DECON stops redundant DMA and the panel self-refreshes
+-		 * from its GRAM until the next atomic_flush()/enable_vblank().
++		 * so DECON stops redundant DMA and schedules DPU hibernation.
+ 		 */
+ 		spin_lock_irqsave(&decon->trig_lock, flags);
+ 		if (!sw_trig && !decon->paused) {
+@@ -1902,9 +2126,12 @@ static irqreturn_t decon_irq(int irq, void *data)
+ 					  DECON_SHADOW_REG_UPDATE_REQ);
+ 
+ 			decon_arm_trigger_locked(decon, keep);
++			enter_psr = !keep;
+ 		}
+ 		spin_unlock_irqrestore(&decon->trig_lock, flags);
+ 		drm_crtc_handle_vblank(&decon->crtc->base);
++		if (enter_psr)
++			decon_hiber_schedule(decon);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+@@ -1920,7 +2147,7 @@ static int decon_bind(struct device *dev, struct device *master, void *data)
+ 	int ret;
+ 
+ 	decon->drm_dev = drm_dev;
+-	;
++	drm_dev->vblank_disable_immediate = true;
+ 
+ 	for (u32 i = 0; i < DECON_WINDOWS_NR; i++) {
+ 		const struct exynos9820_ch_desc *desc = &decon_channels[i];
+@@ -1997,6 +2224,18 @@ static int decon_regs_show(struct seq_file *s, void *unused)
+ {
+ 	struct exynos9820_decon *decon = s->private;
+ 
++	if (!decon->enabled) {
++		seq_puts(s, "disabled\n");
++		return 0;
++	}
++	if (READ_ONCE(decon->hibernated)) {
++		seq_printf(s, "hibernated (enter=%lu exit=%lu)\n",
++			   decon->hiber_enter_cnt, decon->hiber_exit_cnt);
++		return 0;
++	}
++	seq_printf(s, "hiber_cnt enter=%lu exit=%lu\n",
++		   decon->hiber_enter_cnt, decon->hiber_exit_cnt);
++
+ 	seq_printf(s,
+ 		   "global=%#x trig=%#x te_cnt=%#x int_en=%#x int_pend=%#x frame=%#x shadow=%#x\n",
+ 		   readl(decon->regs + DECON_GLOBAL_CONTROL),
+@@ -2073,6 +2312,11 @@ static ssize_t decon_kick_write(struct file *file, const char __user *ubuf,
+ {
+ 	struct exynos9820_decon *decon = file->private_data;
+ 
++	decon_exit_hiber(decon, false);
++	if (!decon->started && decon->enabled) {
++		decon_start_scanout(decon);
++		return len;
++	}
+ 	decon_shadow_update(decon);
+ 	decon_set_trigger(decon, true);
+ 	return len;
+@@ -2125,6 +2369,7 @@ static int decon_pause_set(void *data, u64 val)
+ 	struct exynos9820_decon *decon = data;
+ 	unsigned long flags;
+ 
++	decon_exit_hiber(decon, false);
+ 	if (val) {
+ 		spin_lock_irqsave(&decon->trig_lock, flags);
+ 		decon->paused = true;
+@@ -2135,8 +2380,11 @@ static int decon_pause_set(void *data, u64 val)
+ 	} else {
+ 		spin_lock_irqsave(&decon->trig_lock, flags);
+ 		decon->paused = false;
+-		decon_arm_trigger_locked(decon, true);
++		if (decon->started)
++			decon_arm_trigger_locked(decon, true);
+ 		spin_unlock_irqrestore(&decon->trig_lock, flags);
++		if (!decon->started && decon->enabled)
++			decon_start_scanout(decon);
+ 	}
+ 	return 0;
+ }
+@@ -2236,6 +2484,9 @@ static int decon_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, decon);
+ 	spin_lock_init(&decon->trig_lock);
++	mutex_init(&decon->hiber_lock);
++	INIT_DELAYED_WORK(&decon->hiber_work, decon_hiber_work_fn);
++	INIT_WORK(&decon->hiber_wake_work, decon_hiber_wake_work_fn);
+ 	decon->eint_base = devm_ioremap(dev, 0x10830000, 0x1000);
+ 	debugfs_create_file("decon_regs", 0444, NULL, decon, &decon_regs_fops);
+ 	debugfs_create_file("decon_kick", 0200, NULL, decon, &decon_kick_fops);
+@@ -2245,16 +2496,6 @@ static int decon_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * Bring-up: hold pd_dpu on from probe.  The bootloader left the
+-	 * DECON scanning out; if this device stays runtime-suspended,
+-	 * genpd sync_state powers pd_dpu off (via SMC) as soon as the
+-	 * last consumer probes, wedging the kernel in the SMC call.
+-	 */
+-	ret = pm_runtime_resume_and_get(dev);
+-	if (ret)
+-		return ret;
+-
+ 	ret = component_add(dev, &decon_component_ops);
+ 	return ret;
+ }
+@@ -2262,7 +2503,6 @@ static int decon_probe(struct platform_device *pdev)
+ static void decon_remove(struct platform_device *pdev)
+ {
+ 	component_del(&pdev->dev, &decon_component_ops);
+-	pm_runtime_put(&pdev->dev);
+ }
+ 
+ static int decon_runtime_suspend(struct device *dev)
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_drv.h b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+index 63480ce2..1c800f58 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_drv.h
++++ b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+@@ -139,6 +139,7 @@ struct exynos_drm_plane_config {
+ struct exynos_drm_crtc;
+ struct exynos_drm_crtc_ops {
+ 	void (*atomic_enable)(struct exynos_drm_crtc *crtc);
++	void (*pre_disable)(struct exynos_drm_crtc *crtc);
+ 	void (*atomic_disable)(struct exynos_drm_crtc *crtc);
+ 	int (*enable_vblank)(struct exynos_drm_crtc *crtc);
+ 	void (*disable_vblank)(struct exynos_drm_crtc *crtc);
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fb.c b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+index f8d63193..1a568266 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fb.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+@@ -160,8 +160,32 @@ dma_addr_t exynos_drm_fb_dma_addr(struct drm_framebuffer *fb, int index)
+ 	return exynos_gem->dma_addr + fb->offsets[index];
+ }
+ 
++static void exynos_drm_atomic_commit_tail(struct drm_atomic_state *old_state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	int i;
++
++	/*
++	 * Quiesce active CRTCs (DECON) before bridges disable DSIM / D-PHY /
++	 * panel so in-flight pixel transfers never collide with panel DISPOFF
++	 * or DSIM runtime suspend.
++	 */
++	for_each_oldnew_crtc_in_state(old_state, crtc, old_crtc_state,
++				      new_crtc_state, i) {
++		struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
++
++		if (old_crtc_state->active &&
++		    drm_atomic_crtc_needs_modeset(new_crtc_state) &&
++		    exynos_crtc->ops->pre_disable)
++			exynos_crtc->ops->pre_disable(exynos_crtc);
++	}
++
++	drm_atomic_helper_commit_tail_rpm(old_state);
++}
++
+ static struct drm_mode_config_helper_funcs exynos_drm_mode_config_helpers = {
+-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++	.atomic_commit_tail = exynos_drm_atomic_commit_tail,
+ };
+ 
+ static const struct drm_mode_config_funcs exynos_drm_mode_config_funcs = {
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index e28e840c..1a4baf8a 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <drm/drm_panel.h>
+ 
+ /* commands */
+ #define S6SY761_SENSE_ON		0x10
+@@ -153,12 +154,65 @@ struct s6sy761_data {
+ 	u16 devid;
+ 	u8 tx_channel;
+ 
+-	/* serialises the switch between the normal and the low power mode */
++	/* serialises power state and normal / low-power mode transitions */
+ 	struct mutex mode_lock;
++	struct drm_panel_follower panel_follower;
+ 	bool sponge;
+ 	bool lowpower;
++	bool input_opened;
++	bool hw_powered;
++	bool irq_registered;
++	bool panel_blanked;
++	bool initialized;
+ };
+ 
++static int s6sy761_power_on(struct s6sy761_data *sdata);
++
++static int s6sy761_set_power_locked(struct s6sy761_data *sdata, bool on)
++{
++	int err;
++
++	if (sdata->hw_powered == on)
++		return 0;
++
++	if (on) {
++		sdata->lowpower = false;
++		err = s6sy761_power_on(sdata);
++		if (err)
++			return err;
++		if (sdata->irq_registered)
++			enable_irq(sdata->client->irq);
++		sdata->hw_powered = true;
++	} else {
++		if (sdata->irq_registered)
++			disable_irq(sdata->client->irq);
++		/* Match vendor sec_ts_power(): disable AVDD 4 ms before VDD */
++		regulator_disable(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer);
++		usleep_range(4000, 5000);
++		regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
++		sdata->hw_powered = false;
++	}
++
++	return 0;
++}
++
++static int s6sy761_sync_power_locked(struct s6sy761_data *sdata)
++{
++	bool want = sdata->lowpower ||
++		    (!sdata->panel_blanked && sdata->input_opened);
++	bool was_off = !sdata->hw_powered;
++	int err;
++
++	err = s6sy761_set_power_locked(sdata, want);
++	if (err)
++		return err;
++
++	if (want && was_off && sdata->input_opened && !sdata->lowpower)
++		err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++
++	return err;
++}
++
+ /*
+  * We can't simply use i2c_smbus_read_i2c_block_data because we
+  * need to read more than 255 bytes
+@@ -335,16 +389,36 @@ static irqreturn_t s6sy761_irq_handler(int irq, void *dev)
+ static int s6sy761_input_open(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&sdata->mode_lock);
++	sdata->input_opened = true;
++	if (!sdata->panel_blanked) {
++		ret = s6sy761_set_power_locked(sdata, true);
++		if (!ret)
++			ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++		if (ret) {
++			sdata->input_opened = false;
++			s6sy761_sync_power_locked(sdata);
++		}
++	}
++	mutex_unlock(&sdata->mode_lock);
+ 
+-	return i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	return ret;
+ }
+ 
+ static void s6sy761_input_close(struct input_dev *dev)
+ {
+ 	struct s6sy761_data *sdata = input_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
++
++	mutex_lock(&sdata->mode_lock);
++	sdata->input_opened = false;
++	if (sdata->hw_powered)
++		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
++	s6sy761_sync_power_locked(sdata);
++	mutex_unlock(&sdata->mode_lock);
+ 
+-	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+ 	if (ret)
+ 		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
+ }
+@@ -475,14 +549,27 @@ static ssize_t lowpower_store(struct device *dev,
+ 
+ 	mutex_lock(&sdata->mode_lock);
+ 	if (enable != sdata->lowpower) {
+-		disable_irq(sdata->client->irq);
+-		if (enable)
+-			ret = s6sy761_enter_lowpower(sdata);
+-		else
+-			ret = s6sy761_set_mode(sdata, S6SY761_APP_NORMAL);
+-		if (!ret)
+-			sdata->lowpower = enable;
+-		enable_irq(sdata->client->irq);
++		if (enable) {
++			ret = s6sy761_set_power_locked(sdata, true);
++			if (ret) {
++				mutex_unlock(&sdata->mode_lock);
++				return ret;
++			}
++		}
++		if (sdata->hw_powered) {
++			disable_irq(sdata->client->irq);
++			if (enable)
++				ret = s6sy761_enter_lowpower(sdata);
++			else
++				ret = s6sy761_set_mode(sdata, S6SY761_APP_NORMAL);
++			if (!ret)
++				sdata->lowpower = enable;
++			enable_irq(sdata->client->irq);
++		}
++		if (!enable && !ret)
++			s6sy761_sync_power_locked(sdata);
++		else if (enable && ret)
++			s6sy761_sync_power_locked(sdata);
+ 	}
+ 	mutex_unlock(&sdata->mode_lock);
+ 
+@@ -523,17 +610,35 @@ static int s6sy761_boot_event(struct s6sy761_data *sdata)
+ 
+ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ {
+-	int ret;
++	int ret, retry;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+-				    sdata->regulators);
++	/* Match vendor sec_ts_power(): enable VDD (1.8 V) 1 ms before AVDD (3.0 V) */
++	ret = regulator_enable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
+ 	if (ret)
+ 		return ret;
+ 
+-	msleep(140);
++	usleep_range(1000, 2000);
++
++	ret = regulator_enable(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer);
++	if (ret) {
++		regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
++		return ret;
++	}
++
++	/*
++	 * After a cold power cycle the controller can take >140 ms before its
++	 * I2C interface answers and posts BOOT_COMPLETE; poll every 20 ms
++	 * like vendor sec_ts_wait_for_ready().
++	 */
++	msleep(70);
++	ret = -ETIMEDOUT;
++	for (retry = 0; retry < 15; retry++) {
++		ret = s6sy761_boot_event(sdata);
++		if (ret == 0 || ret == -ENODEV)
++			break;
++		msleep(20);
++	}
+ 
+-	/* double check whether the touch is functional */
+-	ret = s6sy761_boot_event(sdata);
+ 	if (ret == -ENODEV) {
+ 		/*
+ 		 * The rails can be always on, and then the enable above
+@@ -543,31 +648,39 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 		 */
+ 		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SW_RESET);
+ 		if (ret < 0)
+-			return ret;
++			goto err_disable;
+ 
+ 		msleep(140);
+ 
+ 		ret = s6sy761_boot_event(sdata);
+ 	}
+ 	if (ret)
+-		return ret;
++		goto err_disable;
+ 
+ 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
+ 	if (ret < 0)
+-		return ret;
++		goto err_disable;
+ 
+ 	/* for some reasons the device might be stuck in the bootloader */
+-	if (ret != S6SY761_BS_APPLICATION)
+-		return -ENODEV;
++	if (ret != S6SY761_BS_APPLICATION) {
++		ret = -ENODEV;
++		goto err_disable;
++	}
+ 
+ 	/* enable touch functionality */
+ 	ret = i2c_smbus_write_word_data(sdata->client,
+ 					S6SY761_TOUCH_FUNCTION,
+ 					S6SY761_MASK_TOUCH);
+ 	if (ret)
+-		return ret;
++		goto err_disable;
+ 
+ 	return 0;
++
++err_disable:
++	regulator_disable(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer);
++	usleep_range(4000, 5000);
++	regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
++	return ret;
+ }
+ 
+ static int s6sy761_hw_init(struct s6sy761_data *sdata,
+@@ -634,11 +747,45 @@ static void s6sy761_power_off(void *data)
+ {
+ 	struct s6sy761_data *sdata = data;
+ 
+-	disable_irq(sdata->client->irq);
+-	regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
+-						sdata->regulators);
++	mutex_lock(&sdata->mode_lock);
++	s6sy761_set_power_locked(sdata, false);
++	mutex_unlock(&sdata->mode_lock);
++}
++
++static int s6sy761_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct s6sy761_data *sdata =
++		container_of(follower, struct s6sy761_data, panel_follower);
++	int err = 0;
++
++	mutex_lock(&sdata->mode_lock);
++	sdata->panel_blanked = false;
++	if (sdata->initialized)
++		err = s6sy761_sync_power_locked(sdata);
++	mutex_unlock(&sdata->mode_lock);
++
++	return err;
+ }
+ 
++static int s6sy761_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct s6sy761_data *sdata =
++		container_of(follower, struct s6sy761_data, panel_follower);
++
++	mutex_lock(&sdata->mode_lock);
++	sdata->panel_blanked = true;
++	if (sdata->initialized)
++		s6sy761_sync_power_locked(sdata);
++	mutex_unlock(&sdata->mode_lock);
++
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs s6sy761_panel_follower_funcs = {
++	.panel_prepared = s6sy761_panel_prepared,
++	.panel_unpreparing = s6sy761_panel_unpreparing,
++};
++
+ static int s6sy761_probe(struct i2c_client *client)
+ {
+ 	struct s6sy761_data *sdata;
+@@ -673,6 +820,15 @@ static int s6sy761_probe(struct i2c_client *client)
+ 	if (err)
+ 		return err;
+ 
++	if (drm_is_panel_follower(&client->dev)) {
++		sdata->panel_follower.funcs = &s6sy761_panel_follower_funcs;
++		sdata->panel_blanked = true;
++		err = devm_drm_panel_add_follower(&client->dev,
++						  &sdata->panel_follower);
++		if (err)
++			return err;
++	}
++
+ 	err = devm_add_action_or_reset(&client->dev, s6sy761_power_off, sdata);
+ 	if (err)
+ 		return err;
+@@ -680,6 +836,7 @@ static int s6sy761_probe(struct i2c_client *client)
+ 	err = s6sy761_hw_init(sdata, &max_x, &max_y);
+ 	if (err)
+ 		return err;
++	sdata->hw_powered = true;
+ 
+ 	sdata->input = devm_input_allocate_device(&client->dev);
+ 	if (!sdata->input)
+@@ -716,48 +873,67 @@ static int s6sy761_probe(struct i2c_client *client)
+ 
+ 	input_set_drvdata(sdata->input, sdata);
+ 
+-	err = input_register_device(sdata->input);
+-	if (err)
+-		return err;
+-
+ 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
+ 					s6sy761_irq_handler,
+ 					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+ 					"s6sy761_irq", sdata);
+ 	if (err)
+ 		return err;
++	sdata->irq_registered = true;
+ 
+-	pm_runtime_enable(&client->dev);
++	sdata->initialized = true;
++	mutex_lock(&sdata->mode_lock);
++	s6sy761_sync_power_locked(sdata);
++	mutex_unlock(&sdata->mode_lock);
+ 
++	err = input_register_device(sdata->input);
++	if (err)
++		return err;
++
++	/*
++	 * Do not hold a runtime-PM active ref on the i2c client when following
++	 * a DRM panel: fw_devlink links panel followers to the DSI host with
++	 * DL_FLAG_PM_RUNTIME, which would otherwise pin pd_dpu awake during
++	 * blanking and DPU hibernation.  Rail power is managed directly via
++	 * panel_follower + input open/close.
++	 */
+ 	return 0;
+ }
+ 
+ static void s6sy761_remove(struct i2c_client *client)
+ {
+-	pm_runtime_disable(&client->dev);
+ }
+ 
+ static int s6sy761_runtime_suspend(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
+-	return i2c_smbus_write_byte_data(sdata->client,
+-				S6SY761_APPLICATION_MODE, S6SY761_APP_SLEEP);
++	mutex_lock(&sdata->mode_lock);
++	s6sy761_set_power_locked(sdata, false);
++	mutex_unlock(&sdata->mode_lock);
++
++	return 0;
+ }
+ 
+ static int s6sy761_runtime_resume(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
++	int err = 0;
++
++	mutex_lock(&sdata->mode_lock);
++	err = s6sy761_sync_power_locked(sdata);
++	mutex_unlock(&sdata->mode_lock);
+ 
+-	return i2c_smbus_write_byte_data(sdata->client,
+-				S6SY761_APPLICATION_MODE, S6SY761_APP_NORMAL);
++	return err;
+ }
+ 
+ static int s6sy761_suspend(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
+-	s6sy761_power_off(sdata);
++	mutex_lock(&sdata->mode_lock);
++	s6sy761_set_power_locked(sdata, false);
++	mutex_unlock(&sdata->mode_lock);
+ 
+ 	return 0;
+ }
+@@ -765,23 +941,11 @@ static int s6sy761_suspend(struct device *dev)
+ static int s6sy761_resume(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+-	int err;
+-
+-	/* The power cycle leaves the controller in its normal mode. */
+-	sdata->lowpower = false;
+-
+-	err = s6sy761_power_on(sdata);
+-	if (err)
+-		return err;
++	int err = 0;
+ 
+-	enable_irq(sdata->client->irq);
+-
+-	guard(mutex)(&sdata->input->mutex);
+-
+-	if (!input_device_enabled(sdata->input))
+-		return 0;
+-
+-	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
++	mutex_lock(&sdata->mode_lock);
++	err = s6sy761_sync_power_locked(sdata);
++	mutex_unlock(&sdata->mode_lock);
+ 
+ 	return err;
+ }
+diff --git a/drivers/mmc/host/dw_mmc-exynos.c b/drivers/mmc/host/dw_mmc-exynos.c
+index 38460967..078c26f7 100644
+--- a/drivers/mmc/host/dw_mmc-exynos.c
++++ b/drivers/mmc/host/dw_mmc-exynos.c
+@@ -44,6 +44,7 @@ struct dw_mci_exynos_priv_data {
+ 	u32				dqs_delay;
+ 	u32				saved_dqs_en;
+ 	u32				saved_strobe_ctrl;
++	u32				saved_clksel;
+ };
+ 
+ static struct dw_mci_exynos_compatible {
+@@ -189,15 +190,53 @@ static void dw_mci_exynos_set_clksel_timing(struct dw_mci *host, u32 timing)
+ 		set_bit(DW_MMC_CARD_NO_USE_HOLD, &host->slot->flags);
+ }
+ 
++static void dw_mci_exynos_config_hs400(struct dw_mci *host, u32 timing);
++
++static int dw_mci_exynos_runtime_suspend(struct device *dev)
++{
++	struct dw_mci *host = dev_get_drvdata(dev);
++	struct dw_mci_exynos_priv_data *priv = host->priv;
++
++	if (priv) {
++		if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
++		    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
++		    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||
++		    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU ||
++		    priv->ctrl_type == DW_MCI_TYPE_ARTPEC8)
++			priv->saved_clksel = mci_readl(host, CLKSEL64);
++		else
++			priv->saved_clksel = mci_readl(host, CLKSEL);
++	}
++
++	return dw_mci_runtime_suspend(dev);
++}
++
+ static int dw_mci_exynos_runtime_resume(struct device *dev)
+ {
+ 	struct dw_mci *host = dev_get_drvdata(dev);
++	struct dw_mci_exynos_priv_data *priv = host->priv;
+ 	int ret;
+ 
+ 	ret = dw_mci_runtime_resume(dev);
+ 	if (ret)
+ 		return ret;
+ 
++	if (priv) {
++		if (priv->saved_clksel) {
++			if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
++			    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
++			    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870 ||
++			    priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU ||
++			    priv->ctrl_type == DW_MCI_TYPE_ARTPEC8)
++				mci_writel(host, CLKSEL64, priv->saved_clksel);
++			else
++				mci_writel(host, CLKSEL, priv->saved_clksel);
++		}
++		if (host->slot)
++			dw_mci_exynos_config_hs400(host,
++						   host->slot->mmc->ios.timing);
++	}
++
+ 	dw_mci_exynos_config_smu(host);
+ 
+ 	return ret;
+@@ -685,6 +724,8 @@ static int dw_mci_exynos_probe(struct platform_device *pdev)
+ 	pm_runtime_get_noresume(&pdev->dev);
+ 	pm_runtime_set_active(&pdev->dev);
+ 	pm_runtime_enable(&pdev->dev);
++	pm_runtime_set_autosuspend_delay(&pdev->dev, 50);
++	pm_runtime_use_autosuspend(&pdev->dev);
+ 
+ 	ret = dw_mci_pltfm_register(pdev, drv_data);
+ 	if (ret) {
+@@ -695,13 +736,15 @@ static int dw_mci_exynos_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	pm_runtime_put_autosuspend(&pdev->dev);
++
+ 	return 0;
+ }
+ 
+ static void dw_mci_exynos_remove(struct platform_device *pdev)
+ {
++	pm_runtime_get_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+-	pm_runtime_set_suspended(&pdev->dev);
+ 	pm_runtime_put_noidle(&pdev->dev);
+ 
+ 	dw_mci_pltfm_remove(pdev);
+@@ -709,7 +752,7 @@ static void dw_mci_exynos_remove(struct platform_device *pdev)
+ 
+ static const struct dev_pm_ops dw_mci_exynos_pmops = {
+ 	NOIRQ_SYSTEM_SLEEP_PM_OPS(dw_mci_exynos_suspend_noirq, dw_mci_exynos_resume_noirq)
+-	RUNTIME_PM_OPS(dw_mci_runtime_suspend, dw_mci_exynos_runtime_resume, NULL)
++	RUNTIME_PM_OPS(dw_mci_exynos_runtime_suspend, dw_mci_exynos_runtime_resume, NULL)
+ };
+ 
+ static struct platform_driver dw_mci_exynos_pltfm_driver = {
+diff --git a/drivers/pci/controller/dwc/pcie-exynos9820.c b/drivers/pci/controller/dwc/pcie-exynos9820.c
+index b994a619..68db54bc 100644
+--- a/drivers/pci/controller/dwc/pcie-exynos9820.c
++++ b/drivers/pci/controller/dwc/pcie-exynos9820.c
+@@ -59,12 +59,15 @@
+ #define PCIE_BUS_EN			BIT(1)
+ #define PCIE_APP_LTSSM_ENABLE		0x02c
+ #define PCIE_ELBI_LTSSM_ENABLE		0x1
++#define PCIE_IRQ_TOE_EN_PULSE2		0x034
++#define TOE_L12_EXIT_EN			BIT(4)
+ #define PCIE_APP_REQ_EXIT_L1		0x040
+ #define PCIE_ELBI_RDLH_LINKUP		0x074
+ #define PCIE_ELBI_LTSSM_STATE		GENMASK(5, 0)
+ #define PCIE_ELBI_LTSSM_L0		0x11
+ #define PCIE_APP_REQ_EXIT_L1_MODE	0x0f4
+ #define APP_REQ_EXIT_L1_MODE		BIT(0)
++#define L1_REQ_NAK_CONTROL_MASTER	BIT(4)
+ #define PCIE_LINKDOWN_RST_CTRL_SEL	0x1b8
+ #define PCIE_LINKDOWN_RST_MANUAL	BIT(1)
+ #define PCIE_LINKDOWN_RST_FSM		BIT(0)
+@@ -183,6 +186,7 @@ struct exynos9820_pcie {
+ 	struct dw_pcie		pci;
+ 	void __iomem		*pma_base;
+ 	void __iomem		*pcs_base;
++	void __iomem		*ia_base;
+ 	struct regmap		*pmureg;
+ 	struct regmap		*fsysreg;
+ 	struct clk_bulk_data	*clks;
+@@ -302,6 +306,100 @@ static void exynos9820_pcie_phy_config(struct exynos9820_pcie *ep)
+ 			       PCS_CDR_RESET_MASK, 0);
+ }
+ 
++/*
++ * Exynos9820 PCIe0 uses the hardware Interrupt Aggregator (IA at 0x13ec0000)
++ * to automatically pulse the PHY CDR reset after every L1.2 exit once PMA
++ * AFC_DONE asserts, matching vendor exynos_pcie_ia_cfg().
++ */
++static void exynos9820_pcie_ia_config(struct exynos9820_pcie *ep)
++{
++	void __iomem *ia = ep->ia_base;
++
++	if (!ia)
++		return;
++
++	exynos9820_pcie_writel(ep->pci.elbi_base, TOE_L12_EXIT_EN,
++			       PCIE_IRQ_TOE_EN_PULSE2);
++
++	/* Base addresses: 0=ELBI, 1=PMA, 2=PCS, 3=IA */
++	exynos9820_pcie_writel(ia, 0x13ed0000, 0x030);
++	exynos9820_pcie_writel(ia, 0x13ef0000, 0x034);
++	exynos9820_pcie_writel(ia, 0x13ee0000, 0x038);
++	exynos9820_pcie_writel(ia, 0x13ec0000, 0x03c);
++
++	/* IA_CNT_TRG = 10 repeats */
++	exynos9820_pcie_writel(ia, 0x0000000b, 0x010);
++	exynos9820_pcie_writel(ia, 0x0002ffff, 0x040);
++
++	/* SQ0..SQ11: wait PMA AFC_DONE (0x1ec bit 5), pulse PCS CDR_RESET */
++	exynos9820_pcie_writel(ia, 0x50000004, 0x100);
++	exynos9820_pcie_writel(ia, 0x0000ffff, 0x104);
++	exynos9820_pcie_writel(ia, 0x20930014, 0x108);
++	exynos9820_pcie_writel(ia, 0x0000000a, 0x10c);
++	exynos9820_pcie_writel(ia, 0x40030044, 0x110);
++	exynos9820_pcie_writel(ia, 0x00000001, 0x114);
++	exynos9820_pcie_writel(ia, 0x50000004, 0x118);
++	exynos9820_pcie_writel(ia, 0x00000020, 0x11c);
++	exynos9820_pcie_writel(ia, 0x209101ec, 0x120);
++	exynos9820_pcie_writel(ia, 0x00000020, 0x124);
++	exynos9820_pcie_writel(ia, 0x400200d0, 0x128);
++	exynos9820_pcie_writel(ia, 0x000000c0, 0x12c);
++	exynos9820_pcie_writel(ia, 0x400200d0, 0x130);
++	exynos9820_pcie_writel(ia, 0x00000080, 0x134);
++	exynos9820_pcie_writel(ia, 0x400200d0, 0x138);
++	exynos9820_pcie_writel(ia, 0x00000000, 0x13c);
++	exynos9820_pcie_writel(ia, 0x100101ec, 0x140);
++	exynos9820_pcie_writel(ia, 0x00000020, 0x144);
++	exynos9820_pcie_writel(ia, 0x70000004, 0x148);
++	exynos9820_pcie_writel(ia, 0x00000010, 0x14c);
++	exynos9820_pcie_writel(ia, 0x40030010, 0x150);
++	exynos9820_pcie_writel(ia, 0x0001000b, 0x154);
++	exynos9820_pcie_writel(ia, 0x80000000, 0x158);
++	exynos9820_pcie_writel(ia, 0x00000000, 0x15c);
++
++	/* Enable IA */
++	exynos9820_pcie_writel(ia, 0x00000001, 0x000);
++}
++
++static void exynos9820_pcie_l1ss_config(struct dw_pcie *pci)
++{
++	u16 cap;
++	u32 val;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++
++	/* Match 26 MHz AUX clock and vendor L1.2 entry/exit substate timing */
++	dw_pcie_writel_dbi(pci, PCIE_AUX_CLK_FREQ, PCIE_AUX_CLK_FREQ_26MHZ);
++	dw_pcie_writel_dbi(pci, PCIE_L1_SUBSTATES, PCIE_L1_SUBSTATES_VAL);
++
++	/* Ensure RC advertises LTR so Linux enables L1.2 on LTR-capable EPs */
++	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
++	if (cap) {
++		val = dw_pcie_readl_dbi(pci, cap + PCI_EXP_DEVCAP2);
++		val |= PCI_EXP_DEVCAP2_LTR;
++		dw_pcie_writel_dbi(pci, cap + PCI_EXP_DEVCAP2, val);
++	}
++
++	/*
++	 * Advertise vendor-validated T_COMMON_MODE (32 us) and T_POWER_ON
++	 * (130 us = 13 * 10 us) in RC L1SS_CAP so Linux ASPM programs both
++	 * ends with safe Exynos9820 PHY L1.2 restore margins.
++	 */
++	cap = dw_pcie_find_ext_capability(pci, PCI_EXT_CAP_ID_L1SS);
++	if (cap) {
++		val = dw_pcie_readl_dbi(pci, cap + PCI_L1SS_CAP);
++		val &= ~(PCI_L1SS_CAP_CM_RESTORE_TIME |
++			 PCI_L1SS_CAP_P_PWR_ON_SCALE |
++			 PCI_L1SS_CAP_P_PWR_ON_VALUE);
++		val |= FIELD_PREP(PCI_L1SS_CAP_CM_RESTORE_TIME, 32) |
++		       FIELD_PREP(PCI_L1SS_CAP_P_PWR_ON_SCALE, 1) |
++		       FIELD_PREP(PCI_L1SS_CAP_P_PWR_ON_VALUE, 13);
++		dw_pcie_writel_dbi(pci, cap + PCI_L1SS_CAP, val);
++	}
++
++	dw_pcie_dbi_ro_wr_dis(pci);
++}
++
+ /*
+  * One line per recorded state, oldest first, the way the hardware keeps them.
+  * The link state alone is rarely enough: a link stuck in polling looks the
+@@ -421,13 +519,16 @@ static int exynos9820_pcie_host_init(struct dw_pcie_rp *pp)
+ 	gpiod_set_value_cansleep(ep->reset_gpio, 1);
+ 	usleep_range(18000, 20000);
+ 
+-	exynos9820_pcie_writel(pci->elbi_base, APP_REQ_EXIT_L1_MODE,
++	exynos9820_pcie_writel(pci->elbi_base,
++			       APP_REQ_EXIT_L1_MODE | L1_REQ_NAK_CONTROL_MASTER,
+ 			       PCIE_APP_REQ_EXIT_L1_MODE);
+ 	exynos9820_pcie_writel(pci->elbi_base, PCIE_LINKDOWN_RST_MANUAL,
+ 			       PCIE_LINKDOWN_RST_CTRL_SEL);
+ 
+ 	exynos9820_pcie_phy_config(ep);
+ 	exynos9820_pcie_enable_irq_pulse(ep);
++	exynos9820_pcie_ia_config(ep);
++	exynos9820_pcie_l1ss_config(pci);
+ 
+ 	/*
+ 	 * No MSI reaches the CPU on this board: the vendor runs its Wi-Fi on
+@@ -484,12 +585,24 @@ static int exynos9820_pcie_probe(struct platform_device *pdev)
+ 
+ 	ep->pci.dev = dev;
+ 	ep->pci.ops = &dw_pcie_ops;
++	ep->pci.l1ss_support = true;
+ 
+ 	ep->pcs_base = devm_platform_ioremap_resource_byname(pdev, "phy");
+ 	if (IS_ERR(ep->pcs_base))
+ 		return PTR_ERR(ep->pcs_base);
+ 	ep->pma_base = ep->pcs_base + PHY_PMA_OFFSET;
+ 
++	{
++		struct resource *ia_res;
++
++		ia_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ia");
++		if (ia_res) {
++			ep->ia_base = devm_ioremap_resource(dev, ia_res);
++			if (IS_ERR(ep->ia_base))
++				return PTR_ERR(ep->ia_base);
++		}
++	}
++
+ 	ep->pmureg = syscon_regmap_lookup_by_phandle(np,
+ 						     "samsung,pmu-syscon");
+ 	if (IS_ERR(ep->pmureg))
+diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+index 089e5a4b..9d4749bf 100644
+--- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
++++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
+@@ -970,6 +970,7 @@ fail_vbus:
+ }
+ 
+ static bool exynos9820_dp_active;
++static struct exynos5_usbdrd_phy *exynos9820_usbdrd_inst;
+ 
+ void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes);
+ void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes)
+@@ -980,6 +981,22 @@ void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes)
+ }
+ EXPORT_SYMBOL_GPL(exynos9820_usbdrd_dp_notify);
+ 
++void exynos9820_usbdrd_pma_idle(bool idle);
++void exynos9820_usbdrd_pma_idle(bool idle)
++{
++	struct exynos5_usbdrd_phy *phy_drd = exynos9820_usbdrd_inst;
++	u32 reg;
++
++	if (!phy_drd || !phy_drd->reg_phy || !idle || exynos9820_dp_active)
++		return;
++
++	reg = readl(phy_drd->reg_phy + EXYNOS850_DRD_SECPMACTL);
++	reg |= SECPMACTL_PMA_LOW_PWR | SECPMACTL_PMA_TRSV_SW_RST |
++	       SECPMACTL_PMA_CMN_SW_RST | SECPMACTL_PMA_INIT_SW_RST;
++	writel(reg, phy_drd->reg_phy + EXYNOS850_DRD_SECPMACTL);
++}
++EXPORT_SYMBOL_GPL(exynos9820_usbdrd_pma_idle);
++
+ static int exynos5_usbdrd_phy_power_off(struct phy *phy)
+ {
+ 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
+@@ -2758,8 +2775,10 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(phy_drd->dev, PTR_ERR(phy_provider),
+ 				     "Failed to register phy provider\n");
+ 
+-	if (phy_drd->reg_pma && phy_drd->reg_pcs)
++	if (phy_drd->reg_pma && phy_drd->reg_pcs) {
++		exynos9820_usbdrd_inst = phy_drd;
+ 		device_create_file(dev, &dev_attr_usbdp_debug);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/phy/samsung/phy-exynos9820-dsim.c b/drivers/phy/samsung/phy-exynos9820-dsim.c
+index 1fd897c6..a692ca16 100644
+--- a/drivers/phy/samsung/phy-exynos9820-dsim.c
++++ b/drivers/phy/samsung/phy-exynos9820-dsim.c
+@@ -214,6 +214,16 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
+ 		.ulps_exit = 0x1a9,
+ 		.pll_p = 2, .pll_m = 181, .pll_s = 2, .pll_k = 0,
+ 	},
++	/* S6E3FA7 45 Hz mode rate (1209 Mbps) */
++	{
++		.hs_clk_rate = 1209000000UL,
++		.clk_prepare = 48, .clk_zero = 20, .clk_post = 5,
++		.clk_trail = 67,
++		.hs_prepare = 48, .hs_zero = 8, .hs_trail = 61,
++		.lpx = 36, .hs_exit = 7,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 186, .pll_s = 2, .pll_k = 0,
++	},
+ 	/* Overclock rows from vendor dsim_reg.c dphy_timing[] (< 1500 Mbps) */
+ 	{
+ 		.hs_clk_rate = 1248000000UL,
+@@ -233,6 +243,16 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
+ 		.ulps_exit = 0x1a9,
+ 		.pll_p = 2, .pll_m = 200, .pll_s = 2, .pll_k = 0,
+ 	},
++	/* S6E3FA7 50 Hz mode rate (1352 Mbps) */
++	{
++		.hs_clk_rate = 1352000000UL,
++		.clk_prepare = 54, .clk_zero = 22, .clk_post = 5,
++		.clk_trail = 72,
++		.hs_prepare = 53, .hs_zero = 9, .hs_trail = 65,
++		.lpx = 40, .hs_exit = 8,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 208, .pll_s = 2, .pll_k = 0,
++	},
+ 	{
+ 		.hs_clk_rate = 1397500000UL,
+ 		.clk_prepare = 56, .clk_zero = 23, .clk_post = 5,
+@@ -284,6 +304,16 @@ static const struct exynos9820_dsim_phy_timing exynos9820_dsim_phy_timings[] = {
+ 		.ulps_exit = 0x1db,
+ 		.pll_p = 2, .pll_m = 123, .pll_s = 1, .pll_k = 0,
+ 	},
++	/* S6E3FA7 60 Hz mode rate (1625 Mbps) */
++	{
++		.hs_clk_rate = 1625000000UL,
++		.clk_prepare = 7, .clk_zero = 27, .clk_post = 7,
++		.clk_trail = 7,
++		.hs_prepare = 7, .hs_zero = 13, .hs_trail = 6,
++		.lpx = 6, .hs_exit = 11,
++		.ulps_exit = 0x1a9,
++		.pll_p = 2, .pll_m = 125, .pll_s = 1, .pll_k = 0,
++	},
+ 	{
+ 		.hs_clk_rate = 1651000000UL,
+ 		.clk_prepare = 7, .clk_zero = 28, .clk_post = 7,
+@@ -623,10 +653,10 @@ static void exynos9820_dsim_phy_set_timing(struct exynos9820_dsim_phy *phy)
+ 	else
+ 		skewcal_en = hs_under_1500 ? 0 : DSIM_PHY_SKEWCAL_EN;
+ 
+-	dev_info(phy->dev,
+-		 "dphy timing: %lu bps P=%u M=%u S=%u K=%#x hstx_sel=%u skewcal=%u\n",
+-		 t->hs_clk_rate, t->pll_p, t->pll_m, t->pll_s, t->pll_k,
+-		 !!hs_en, !!skewcal_en);
++	dev_dbg(phy->dev,
++		"dphy timing: %lu bps P=%u M=%u S=%u K=%#x hstx_sel=%u skewcal=%u\n",
++		t->hs_clk_rate, t->pll_p, t->pll_m, t->pll_s, t->pll_k,
++		!!hs_en, !!skewcal_en);
+ 
+ 	/* clock lane */
+ 	exynos9820_dsim_phy_update(phy, DSIM_PHY_MC_TIME_CON4,
+@@ -751,14 +781,19 @@ static int exynos9820_dsim_phy_configure(struct phy *_phy,
+ 		    cfg->hs_clk_rate > 1755000000UL)
+ 			return -EINVAL;
+ 
+-		if (cfg->hs_clk_rate == 1143000000UL) {
++		if (cfg->hs_clk_rate == 1143000000UL &&
++		    phy->timing && phy->timing->pll_s == 2) {
+ 			m = 176;
+ 			k = 0xd89e;
+ 		} else {
++			unsigned long step = (phy->timing && phy->timing->pll_s == 1) ?
++					     13000000UL : 6500000UL;
++			u32 m_min = (step == 13000000UL) ? 60 : 120;
++			u32 m_max = (step == 13000000UL) ? 140 : 270;
++
+ 			m = clamp_t(u32,
+-				    DIV_ROUND_CLOSEST(cfg->hs_clk_rate,
+-						      6500000UL),
+-				    120, 270);
++				    DIV_ROUND_CLOSEST(cfg->hs_clk_rate, step),
++				    m_min, m_max);
+ 		}
+ 		exynos9820_dsim_phy_update(phy, DSIM_PHY_PLL_CON2,
+ 					   DSIM_PHY_PLL_CON2_USE_SDW,
+@@ -869,8 +904,8 @@ static int exynos9820_dsim_phy_power_on(struct phy *_phy)
+ 
+ 		regmap_read(phy->pmu, EXYNOS9820_DSIM_PHY_TOP_ISO, &top_iso);
+ 		regmap_read(phy->pmu, EXYNOS9820_DSIM_PHY_LINK_ISO, &link_iso);
+-		dev_info(phy->dev, "pmu iso top=%#x link=%#x\n",
+-			 top_iso, link_iso);
++		dev_dbg(phy->dev, "pmu iso top=%#x link=%#x\n",
++			top_iso, link_iso);
+ 	}
+ 
+ 	dev_dbg(phy->dev, "dphy: reset assert\n");
+@@ -945,7 +980,7 @@ static int exynos9820_dsim_phy_power_off(struct phy *_phy)
+ 	 */
+ 	phy->timing = NULL;
+ 	phy->lanes = 0;
+-	pm_runtime_put(phy->dev);
++	pm_runtime_put_sync(phy->dev);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos.c b/drivers/pinctrl/samsung/pinctrl-exynos.c
+index 81fe0b08..c7c59772 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos.c
+@@ -523,19 +523,30 @@ gs101_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
+ static int exynos_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
+ {
+ 	struct samsung_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+-	unsigned long bit = 1UL << (2 * bank->eint_offset + irqd->hwirq);
++	unsigned int bit_num = 2 * bank->eint_offset + irqd->hwirq;
++	unsigned int reg_idx = bit_num / 32;
++	u32 bit = BIT(bit_num % 32);
+ 
+ 	pr_info("wake %s for irq %u (%s-%lu)\n", str_enabled_disabled(on),
+ 		irqd->irq, bank->name, irqd->hwirq);
+ 
++	if (reg_idx >= MAX_WAKEUP_REG)
++		return 0;
++
+ 	if (!on)
+-		eint_wake_mask_values[0] |= bit;
++		eint_wake_mask_values[reg_idx] |= bit;
+ 	else
+-		eint_wake_mask_values[0] &= ~bit;
++		eint_wake_mask_values[reg_idx] &= ~bit;
+ 
+ 	return 0;
+ }
+ 
++u64 exynos_get_eint_wake_mask(void)
++{
++	return ((u64)eint_wake_mask_values[1] << 32) | eint_wake_mask_values[0];
++}
++EXPORT_SYMBOL_GPL(exynos_get_eint_wake_mask);
++
+ static void
+ exynos_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
+ 				    struct exynos_irq_chip *irq_chip)
+@@ -629,6 +640,7 @@ static const struct exynos_irq_chip exynos7_wkup_irq_chip __initconst = {
+ 		.irq_set_wake = exynos_wkup_irq_set_wake,
+ 		.irq_request_resources = exynos_irq_request_resources,
+ 		.irq_release_resources = exynos_irq_release_resources,
++		.flags = IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
+ 	},
+ 	.eint_con = EXYNOS7_WKUP_ECON_OFFSET,
+ 	.eint_mask = EXYNOS7_WKUP_EMASK_OFFSET,
+@@ -664,6 +676,7 @@ static const struct exynos_irq_chip gs101_wkup_irq_chip __initconst = {
+ 		.irq_set_wake = gs101_wkup_irq_set_wake,
+ 		.irq_request_resources = exynos_irq_request_resources,
+ 		.irq_release_resources = exynos_irq_release_resources,
++		.flags = IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
+ 	},
+ 	.eint_con = EXYNOS7_WKUP_ECON_OFFSET,
+ 	.eint_mask = EXYNOS7_WKUP_EMASK_OFFSET,
 diff --git a/drivers/pmdomain/samsung/exynos-pm-domains.c b/drivers/pmdomain/samsung/exynos-pm-domains.c
 index 658aaa2f..3ce08f98 100644
 --- a/drivers/pmdomain/samsung/exynos-pm-domains.c
@@ -872,699 +2892,222 @@ index 658aaa2f..3ce08f98 100644
  static int exynos_pd_resume_noirq(struct device *dev)
  {
  	struct exynos_pm_domain *pd = dev_get_drvdata(dev);
-diff --git a/sound/soc/samsung/exynos9820-abox.c b/sound/soc/samsung/exynos9820-abox.c
-index 70d9951..8c8d250 100644
---- a/sound/soc/samsung/exynos9820-abox.c
-+++ b/sound/soc/samsung/exynos9820-abox.c
-@@ -37,7 +37,9 @@
- #include <linux/module.h>
- #include <linux/mutex.h>
- #include <linux/of.h>
-+#include <linux/pinctrl/consumer.h>
- #include <linux/platform_device.h>
-+#include <linux/pm_runtime.h>
- #include <linux/sizes.h>
- #include <sound/pcm_params.h>
- #include <sound/soc.h>
-@@ -165,6 +167,9 @@ struct abox {
- 	int dram_users;
- };
- 
-+static int abox_pm_get(struct abox *abox);
-+static void abox_pm_put(struct abox *abox);
-+
- static struct abox_port *abox_port(struct abox *abox,
- 				   struct snd_pcm_substream *substream)
- {
-@@ -327,6 +332,10 @@ static int abox_pcm_open(struct snd_soc_component *component,
- 	if (ret < 0)
- 		return ret;
- 
-+	ret = abox_pm_get(abox);
-+	if (ret < 0)
-+		return ret;
-+
- 	abox_stream(abox, substream)->substream = substream;
- 	abox_dram(abox, true);
- 	return 0;
-@@ -343,6 +352,7 @@ static int abox_pcm_close(struct snd_soc_component *component,
- 	abox_clock_put(abox, port, s);
- 	abox_dram(abox, false);
- 	s->substream = NULL;
-+	abox_pm_put(abox);
- 	return 0;
- }
- 
-@@ -625,19 +635,65 @@ static struct snd_soc_dai_driver abox_dais[] = {
- 		      ABOX_UAIF_STREAM("UAIF1 Capture", ABOX_RATES)),
- };
- 
-+static int abox_pm_get(struct abox *abox)
-+{
-+	int ret;
-+
-+	ret = pm_runtime_resume_and_get(abox->dev);
-+	if (ret < 0)
-+		return ret;
-+
-+	ret = clk_prepare(abox->aclk);
-+	if (ret) {
-+		pm_runtime_put_sync(abox->dev);
-+		return ret;
-+	}
-+
-+	return 0;
-+}
-+
-+static void abox_pm_put(struct abox *abox)
-+{
-+	clk_unprepare(abox->aclk);
-+	pm_runtime_put_sync(abox->dev);
-+}
-+
- static void abox_stop_all(void *data)
- {
- 	struct abox *abox = data;
- 	int p, i;
- 
-+	if (abox_pm_get(abox) < 0)
-+		return;
- 	for (p = 0; p < ARRAY_SIZE(abox->port); p++) {
- 		for (i = 0; i < ARRAY_SIZE(abox->port[p].stream); i++) {
- 			hrtimer_cancel(&abox->port[p].stream[i].timer);
- 			abox_dma_stop(abox, abox->port[p].stream[i].dma);
- 		}
- 	}
-+	abox_pm_put(abox);
- }
- 
-+static void abox_pm_disable(void *data)
-+{
-+	pm_runtime_disable(data);
-+}
-+
-+static int abox_runtime_resume(struct device *dev)
-+{
-+	pinctrl_pm_select_default_state(dev);
-+	return 0;
-+}
-+
-+static int abox_runtime_suspend(struct device *dev)
-+{
-+	return 0;
-+}
-+
-+static const struct dev_pm_ops abox_pm_ops = {
-+	RUNTIME_PM_OPS(abox_runtime_suspend, abox_runtime_resume, NULL)
-+};
-+
- static int abox_port_init(struct abox *abox, unsigned int p)
- {
- 	struct abox_port *port = &abox->port[p];
-@@ -683,8 +739,7 @@ static int abox_probe(struct platform_device *pdev)
- 	if (IS_ERR(abox->sfr))
- 		return PTR_ERR(abox->sfr);
- 
--	/* the bus clock has to run before the first register access */
--	abox->aclk = devm_clk_get_enabled(dev, "aclk");
-+	abox->aclk = devm_clk_get(dev, "aclk");
- 	if (IS_ERR(abox->aclk))
- 		return dev_err_probe(dev, PTR_ERR(abox->aclk), "no bus clock\n");
- 
-@@ -701,14 +756,28 @@ static int abox_probe(struct platform_device *pdev)
- 
- 	platform_set_drvdata(pdev, abox);
- 
--	ret = devm_add_action_or_reset(dev, abox_stop_all, abox);
-+	pm_runtime_set_suspended(dev);
-+	pm_runtime_enable(dev);
-+	ret = devm_add_action_or_reset(dev, abox_pm_disable, dev);
- 	if (ret)
- 		return ret;
- 
-+	ret = abox_pm_get(abox);
-+	if (ret < 0)
-+		return ret;
-+
- 	dev_dbg(dev, "ABOX version %08x\n", readl(abox->sfr + 0x4));
- 
--	return devm_snd_soc_register_component(dev, &abox_component, abox_dais,
--					       ARRAY_SIZE(abox_dais));
-+	ret = devm_add_action_or_reset(dev, abox_stop_all, abox);
-+	if (ret) {
-+		abox_pm_put(abox);
-+		return ret;
-+	}
-+
-+	ret = devm_snd_soc_register_component(dev, &abox_component, abox_dais,
-+					      ARRAY_SIZE(abox_dais));
-+	abox_pm_put(abox);
-+	return ret;
- }
- 
- static const struct of_device_id abox_of_match[] = {
-@@ -722,6 +791,7 @@ static struct platform_driver abox_driver = {
- 	.driver = {
- 		.name = "exynos9820-abox",
- 		.of_match_table = abox_of_match,
-+		.pm = pm_ptr(&abox_pm_ops),
- 	},
- };
- module_platform_driver(abox_driver);
-diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
-index 3bd8e221..c794b217 100644
---- a/drivers/ufs/host/ufs-exynos.c
-+++ b/drivers/ufs/host/ufs-exynos.c
-@@ -2066,6 +2066,7 @@ static int exynos_ufs_probe(struct platform_device *pdev)
- 	} else if (of_device_is_compatible(dev->of_node, "samsung,exynos9820-ufs")) {
- 		struct ufs_hba *hba = platform_get_drvdata(pdev);
- 
-+		hba->rpm_lvl = UFS_PM_LVL_5;
- 		hba->spm_lvl = UFS_PM_LVL_5;
- 	}
- 
-@@ -2104,6 +2105,12 @@ static void exynos9820_ufs_set_adapt_length(struct exynos_ufs *ufs, u32 attr)
- 
- static int exynos9820_ufs_drv_init(struct exynos_ufs *ufs)
- {
-+	struct ufs_hba *hba = ufs->hba;
-+
-+	/* Enable clock gating, Hibern8 on idle, and runtime autosuspend */
-+	hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
-+		     UFSHCD_CAP_RPM_AUTOSUSPEND;
-+
- 	return exynos_ufs_shareability(ufs);
- }
- 
-diff --git a/drivers/phy/samsung/phy-exynos5-usbdrd.c b/drivers/phy/samsung/phy-exynos5-usbdrd.c
-index 089e5a4b..9d4749bf 100644
---- a/drivers/phy/samsung/phy-exynos5-usbdrd.c
-+++ b/drivers/phy/samsung/phy-exynos5-usbdrd.c
-@@ -970,6 +970,7 @@ fail_vbus:
- }
- 
- static bool exynos9820_dp_active;
-+static struct exynos5_usbdrd_phy *exynos9820_usbdrd_inst;
- 
- void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes);
- void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes)
-@@ -980,6 +981,22 @@ void exynos9820_usbdrd_dp_notify(bool active, unsigned int lanes)
- }
- EXPORT_SYMBOL_GPL(exynos9820_usbdrd_dp_notify);
- 
-+void exynos9820_usbdrd_pma_idle(bool idle);
-+void exynos9820_usbdrd_pma_idle(bool idle)
-+{
-+	struct exynos5_usbdrd_phy *phy_drd = exynos9820_usbdrd_inst;
-+	u32 reg;
-+
-+	if (!phy_drd || !phy_drd->reg_phy || !idle || exynos9820_dp_active)
-+		return;
-+
-+	reg = readl(phy_drd->reg_phy + EXYNOS850_DRD_SECPMACTL);
-+	reg |= SECPMACTL_PMA_LOW_PWR | SECPMACTL_PMA_TRSV_SW_RST |
-+	       SECPMACTL_PMA_CMN_SW_RST | SECPMACTL_PMA_INIT_SW_RST;
-+	writel(reg, phy_drd->reg_phy + EXYNOS850_DRD_SECPMACTL);
-+}
-+EXPORT_SYMBOL_GPL(exynos9820_usbdrd_pma_idle);
-+
- static int exynos5_usbdrd_phy_power_off(struct phy *phy)
- {
- 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
-@@ -2758,8 +2775,10 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
- 		return dev_err_probe(phy_drd->dev, PTR_ERR(phy_provider),
- 				     "Failed to register phy provider\n");
- 
--	if (phy_drd->reg_pma && phy_drd->reg_pcs)
-+	if (phy_drd->reg_pma && phy_drd->reg_pcs) {
-+		exynos9820_usbdrd_inst = phy_drd;
- 		device_create_file(dev, &dev_attr_usbdp_debug);
-+	}
- 
- 	return 0;
- }
-diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
-index b06dae7e..384437d7 100644
---- a/drivers/usb/dwc3/gadget.c
-+++ b/drivers/usb/dwc3/gadget.c
-@@ -4368,11 +4368,25 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
- 		dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(64);
- 		dwc->gadget->ep0->maxpacket = 64;
- 		dwc->gadget->speed = USB_SPEED_HIGH;
-+#if IS_BUILTIN(CONFIG_PHY_EXYNOS5_USBDRD)
-+		{
-+			extern void exynos9820_usbdrd_pma_idle(bool idle);
-+
-+			exynos9820_usbdrd_pma_idle(true);
-+		}
-+#endif
- 		break;
- 	case DWC3_DSTS_FULLSPEED:
- 		dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(64);
- 		dwc->gadget->ep0->maxpacket = 64;
- 		dwc->gadget->speed = USB_SPEED_FULL;
-+#if IS_BUILTIN(CONFIG_PHY_EXYNOS5_USBDRD)
-+		{
-+			extern void exynos9820_usbdrd_pma_idle(bool idle);
-+
-+			exynos9820_usbdrd_pma_idle(true);
-+		}
-+#endif
- 		break;
- 	}
- 
-diff --git a/drivers/phy/samsung/phy-exynos9820-dsim.c b/drivers/phy/samsung/phy-exynos9820-dsim.c
-index 1fd897c6..9a3f8cb2 100644
---- a/drivers/phy/samsung/phy-exynos9820-dsim.c
-+++ b/drivers/phy/samsung/phy-exynos9820-dsim.c
-@@ -945,7 +945,7 @@ static int exynos9820_dsim_phy_power_off(struct phy *_phy)
+diff --git a/drivers/regulator/s2mps11.c b/drivers/regulator/s2mps11.c
+index 88a8c7f9..20698c88 100644
+--- a/drivers/regulator/s2mps11.c
++++ b/drivers/regulator/s2mps11.c
+@@ -43,6 +43,12 @@ struct s2mps11_info {
  	 */
- 	phy->timing = NULL;
- 	phy->lanes = 0;
--	pm_runtime_put(phy->dev);
-+	pm_runtime_put_sync(phy->dev);
- 
- 	return 0;
- }
-diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
-index d9bdb6d9..de442171 100644
---- a/drivers/gpu/drm/bridge/samsung-dsim.c
-+++ b/drivers/gpu/drm/bridge/samsung-dsim.c
-@@ -1043,6 +1043,9 @@ static unsigned long samsung_dsim_set_external_pll(struct samsung_dsim *dsi,
- 	union phy_configure_opts opts = { };
- 	int ret;
- 
-+	if (dsi->phy_powered)
-+		return dsi->hs_clock;
-+
- 	ret = phy_mipi_dphy_get_default_config_for_hsclk(freq, dsi->lanes,
- 							 &opts.mipi_dphy);
- 	if (ret < 0) {
-@@ -2107,6 +2110,25 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
- 	if (dsi->state & DSIM_STATE_INITIALIZED)
- 		return 0;
+ 	DECLARE_BITMAP(suspend_state, S2MPS_REGULATOR_MAX);
  
 +	/*
-+	 * On Exynos9820 the MIPI D-PHY provides the word clock needed for
-+	 * DSIM_SWRST_REG to complete; writing SWRST while the external D-PHY
-+	 * is powered off / PMU-isolated stalls the APB bus on unblank.
-+	 * Bring up the external D-PHY before issuing the DSIM soft reset.
++	 * Cached enable-mode bits [7:6] for S2MPS19/S2MPS20 regulators
++	 * (PWREN=0x40, PWREN_MIF=0x80, ALWAYS_ON=0xc0).
 +	 */
-+	if (driver_data->has_external_phy && !dsi->phy_powered) {
-+		unsigned long target_clk;
-+
-+		if (dsi->burst_clk_rate)
-+			target_clk = dsi->burst_clk_rate;
-+		else
-+			target_clk = DIV_ROUND_UP(dsi->mode.clock * 1000UL *
-+				mipi_dsi_pixel_format_to_bpp(dsi->format),
-+				dsi->lanes);
-+		if (!samsung_dsim_set_external_pll(dsi, target_clk))
-+			return -EFAULT;
-+	}
-+
- 	dev_dbg(dsi->dev, "dsim init: reset\n");
- 	samsung_dsim_reset(dsi);
- 	dev_dbg(dsi->dev, "dsim init: reset done\n");
-@@ -2183,6 +2205,11 @@ static void samsung_dsim_atomic_pre_enable(struct drm_bridge *bridge,
- 		dev_err(dsi->dev, "failed to enable DSI device.\n");
- 		return;
- 	}
-+	/*
-+	 * Drop the boot-time runtime-PM forbid now that DECON takeover has
-+	 * stopped S-Boot's scanout and this enable path holds a live ref.
-+	 */
-+	pm_runtime_allow(dsi->dev);
- 	dev_dbg(dsi->dev, "dsim: runtime resumed\n");
- 
- 	dsi->state |= DSIM_STATE_ENABLED;
-@@ -3022,6 +3049,7 @@ int samsung_dsim_probe(struct platform_device *pdev)
- 	debugfs_create_file("dsim_sdw_upd", 0600, NULL, dsi,
- 			    &dsim_sdw_upd_fops);
- 
-+	pm_runtime_forbid(dev);
- 	pm_runtime_enable(dev);
- 
- 	dsi->bridge.of_node = dev->of_node;
-@@ -3039,19 +3067,6 @@ int samsung_dsim_probe(struct platform_device *pdev)
- 			goto err_disable_runtime;
- 	}
- 
--	/*
--	 * Bring-up: hold the DSIM (and thus pd_dpu) on from probe.
--	 * samsung_dsim_resume() on this variant only enables the
--	 * regulators and bus clock (the external PHY is powered from
--	 * set_external_pll, not resume), and without it the APB clock
--	 * gates off as soon as the DECON stops during a takeover
--	 * modeset, hanging the first DSIM register access after it
--	 * (the brightness write in panel enable).
--	 */
--	ret = pm_runtime_resume_and_get(dev);
--	if (ret)
--		goto err_disable_runtime;
--
- 	return 0;
- 
- err_disable_runtime:
-@@ -3065,7 +3080,7 @@ void samsung_dsim_remove(struct platform_device *pdev)
- {
- 	struct samsung_dsim *dsi = platform_get_drvdata(pdev);
- 
--	pm_runtime_put(&pdev->dev);
-+	pm_runtime_allow(&pdev->dev);
- 	pm_runtime_disable(&pdev->dev);
- 
- 	if (dsi->plat_data->host_ops && dsi->plat_data->host_ops->unregister_host)
-diff --git a/drivers/gpu/drm/exynos/exynos_drm_drv.h b/drivers/gpu/drm/exynos/exynos_drm_drv.h
-index 63480ce2..1c800f58 100644
---- a/drivers/gpu/drm/exynos/exynos_drm_drv.h
-+++ b/drivers/gpu/drm/exynos/exynos_drm_drv.h
-@@ -139,6 +139,7 @@ struct exynos_drm_plane_config {
- struct exynos_drm_crtc;
- struct exynos_drm_crtc_ops {
- 	void (*atomic_enable)(struct exynos_drm_crtc *crtc);
-+	void (*pre_disable)(struct exynos_drm_crtc *crtc);
- 	void (*atomic_disable)(struct exynos_drm_crtc *crtc);
- 	int (*enable_vblank)(struct exynos_drm_crtc *crtc);
- 	void (*disable_vblank)(struct exynos_drm_crtc *crtc);
-diff --git a/drivers/gpu/drm/exynos/exynos_drm_fb.c b/drivers/gpu/drm/exynos/exynos_drm_fb.c
-index f8d63193..1a568266 100644
---- a/drivers/gpu/drm/exynos/exynos_drm_fb.c
-+++ b/drivers/gpu/drm/exynos/exynos_drm_fb.c
-@@ -160,8 +160,32 @@ dma_addr_t exynos_drm_fb_dma_addr(struct drm_framebuffer *fb, int index)
- 	return exynos_gem->dma_addr + fb->offsets[index];
- }
- 
-+static void exynos_drm_atomic_commit_tail(struct drm_atomic_state *old_state)
-+{
-+	struct drm_crtc *crtc;
-+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
-+	int i;
-+
-+	/*
-+	 * Quiesce active CRTCs (DECON) before bridges disable DSIM / D-PHY /
-+	 * panel so in-flight pixel transfers never collide with panel DISPOFF
-+	 * or DSIM runtime suspend.
-+	 */
-+	for_each_oldnew_crtc_in_state(old_state, crtc, old_crtc_state,
-+				      new_crtc_state, i) {
-+		struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
-+
-+		if (old_crtc_state->active &&
-+		    drm_atomic_crtc_needs_modeset(new_crtc_state) &&
-+		    exynos_crtc->ops->pre_disable)
-+			exynos_crtc->ops->pre_disable(exynos_crtc);
-+	}
-+
-+	drm_atomic_helper_commit_tail_rpm(old_state);
-+}
-+
- static struct drm_mode_config_helper_funcs exynos_drm_mode_config_helpers = {
--	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
-+	.atomic_commit_tail = exynos_drm_atomic_commit_tail,
- };
- 
- static const struct drm_mode_config_funcs exynos_drm_mode_config_funcs = {
-diff --git a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-index 14f58f16..e4dc2dfe 100644
---- a/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-+++ b/drivers/gpu/drm/exynos/exynos9820_drm_decon.c
-@@ -1330,10 +1330,20 @@ static void decon_stop(struct exynos9820_decon *decon)
- 		if (ret)
- 			dev_warn(decon->dev, "decon_stop: force stop still busy (0x%x)\n", val);
- 	} else {
--		dev_info(decon->dev, "decon_stop: clean idle (before=0x%x after=0x%x)\n",
--			 before, val);
-+		dev_dbg(decon->dev, "decon_stop: clean idle (before=0x%x after=0x%x)\n",
-+			before, val);
-+		/*
-+		 * If DECON was mid-frame, allow OUTFIFO/IDMA/DSIM to drain
-+		 * before resetting DECON and releasing QACTIVE.
-+		 */
-+		if (!(before & DECON_GLOBAL_CONTROL_IDLE_STATUS))
-+			usleep_range(5000, 6000);
- 	}
- 
-+	decon_write_mask(decon, DECON_GLOBAL_CONTROL, 0,
-+			 DECON_GLOBAL_CONTROL_DECON_EN |
-+			 DECON_GLOBAL_CONTROL_DECON_EN_F);
-+
- 	writel(0, decon->regs + DECON_INTERRUPT_ENABLE);
- 	writel(~0, decon->regs + DECON_INTERRUPT_PENDING);
- 
-@@ -1349,7 +1359,7 @@ static void decon_stop(struct exynos9820_decon *decon)
- 			       10, 10000))
- 		dev_warn(decon->dev, "decon_stop: SRESET did not clear (0x%x)\n", val);
- 	else
--		dev_info(decon->dev, "decon_stop: SRESET done (global=0x%x)\n", val);
-+		dev_dbg(decon->dev, "decon_stop: SRESET done (global=0x%x)\n", val);
- }
- 
- /* ------------------------------------------------------------- KMS pipe */
-@@ -1401,6 +1411,19 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
- 	decon_stop(decon);
- 	dev_dbg(decon->dev, "decon stage: stopped\n");
- 
-+	/*
-+	 * S-Boot's scanout is now stopped and decon itself holds a runtime PM
-+	 * reference on pd_dpu and cmu_dpu; drop the boot-time holds so blanking
-+	 * can cleanly suspend cmu_dpu and power off pd_dpu.
-+	 */
-+	{
-+		extern void exynos_pd_clear_always_on(struct device *dev);
-+		extern void exynos9820_cmu_dpu_allow_suspend(void);
-+
-+		exynos_pd_clear_always_on(decon->dev);
-+		exynos9820_cmu_dpu_allow_suspend();
-+	}
++	unsigned int opmode[S2MPS_REGULATOR_MAX];
 +
  	/*
- 	 * This panel is command mode.  Left in video mode the block expects
- 	 * the DDI to provide the frame timing and never raises frame-done;
-@@ -1450,6 +1473,23 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
- 	dev_dbg(decon->dev, "decon stage: irq unmasked\n");
- }
- 
-+static void decon_pre_disable(struct exynos_drm_crtc *crtc)
+ 	 * Array (size: number of regulators) with GPIO-s for external
+ 	 * sleep control.
+@@ -255,13 +261,13 @@ static int s2mps11_regulator_enable(struct regulator_dev *rdev)
+ 		if (test_bit(rdev_id, s2mps11->suspend_state))
+ 			val = S2MPS19_ENABLE_SUSPEND;
+ 		else
+-			val = rdev->desc->enable_mask;
++			val = s2mps11->opmode[rdev_id] ?: rdev->desc->enable_mask;
+ 		break;
+ 	case S2MPS20X:
+ 		if (test_bit(rdev_id, s2mps11->suspend_state))
+ 			val = S2MPS20_ENABLE_SUSPEND;
+ 		else
+-			val = rdev->desc->enable_mask;
++			val = s2mps11->opmode[rdev_id] ?: rdev->desc->enable_mask;
+ 		break;
+ 	case S2MPU02:
+ 		if (test_bit(rdev_id, s2mps11->suspend_state))
+@@ -1113,12 +1119,97 @@ static const struct regulator_ops s2mpu02_buck_ops = {
+  * anything, so the vendor leaves them out of its own table and no voltage
+  * range is known for them.  They are left out here for the same reason.
+  */
++static unsigned int s2mps19_of_map_mode(unsigned int val)
 +{
-+	struct exynos9820_decon *decon = crtc->ctx;
-+	unsigned long flags;
-+
-+	if (!decon->enabled || keep_decon)
-+		return;
-+
-+	spin_lock_irqsave(&decon->trig_lock, flags);
-+	decon->vblank_enabled = false;
-+	decon_arm_trigger_locked(decon, false);
-+	spin_unlock_irqrestore(&decon->trig_lock, flags);
-+
-+	decon_stop(decon);
-+	decon->started = false;
++	switch (val) {
++	case 1: /* SEC_OPMODE_SUSPEND: gated by PWREN */
++		return REGULATOR_MODE_STANDBY;
++	case 2: /* SEC_OPMODE_MIF: gated by PWREN_MIF (SICD/MIF_SICD) */
++		return REGULATOR_MODE_IDLE;
++	case 3: /* SEC_OPMODE_ON: always on */
++		return REGULATOR_MODE_NORMAL;
++	default:
++		return REGULATOR_MODE_INVALID;
++	}
 +}
 +
- static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
- {
- 	struct exynos9820_decon *decon = crtc->ctx;
-@@ -1468,15 +1508,20 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
- 		return;
- 	}
- 
-+	bool need_stop = decon->started;
-+
- 	disable_irq(decon->irq);
- 	decon->enabled = false;
- 	decon->started = false;
- 	decon->vblank_enabled = false;
- 	decon->trig_armed = false;
- 	decon->cur_vrefresh = 0;
-+	for (unsigned int i = 0; i < DECON_WINDOWS_NR; i++)
-+		decon->plane_win[i] = -1;
- 
--	decon_stop(decon);
--	pm_runtime_put(decon->dev);
-+	if (need_stop)
-+		decon_stop(decon);
-+	pm_runtime_put_sync(decon->dev);
- }
- 
- static int decon_enable_vblank(struct exynos_drm_crtc *crtc)
-@@ -1571,6 +1616,30 @@ module_param(no_scanout, bool, 0644);
- MODULE_PARM_DESC(no_scanout, "bring-up: leave the DECON stopped after modeset");
- 
- 
-+static void decon_update_vrefresh(struct exynos_drm_crtc *crtc)
++static int s2mps19_regulator_set_mode(struct regulator_dev *rdev,
++				      unsigned int mode)
 +{
-+	struct exynos9820_decon *decon = crtc->ctx;
-+	unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
-+	int vb;
++	struct s2mps11_info *s2mps11 = rdev_get_drvdata(rdev);
++	int rdev_id = rdev_get_id(rdev);
++	unsigned int op, cur;
++	int ret;
 +
-+	if (!vr || vr == decon->cur_vrefresh)
-+		return;
-+
-+	decon->cur_vrefresh = vr;
-+	drm_calc_timestamping_constants(&crtc->base,
-+					&crtc->base.state->adjusted_mode);
-+
-+	/*
-+	 * Shadow PLL hopping latches on a live frame boundary.  Hold a vblank
-+	 * reference so command-mode PSR does not disarm HW_TRIG_EN while
-+	 * DSIM_OPTION_SUITE UPDT_EN is active.
-+	 */
-+	vb = drm_crtc_vblank_get(&crtc->base);
-+	samsung_dsim_update_vrefresh(decon->bridge, vr);
-+	if (!vb)
-+		drm_crtc_vblank_put(&crtc->base);
-+}
-+
- static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
- {
- 	struct exynos9820_decon *decon = crtc->ctx;
-@@ -1626,6 +1695,23 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
- 		u32 req = DECON_SHADOW_REG_UPDATE_REQ_GLOBAL | decon->win_dirty;
- 		u32 i;
- 
-+		/*
-+		 * After a DPMS blank/unblank, decon_idma_init() resets all IDMA
-+		 * registers (including BASE_ADDR_Y=0), while DRM may skip
-+		 * update_plane() if the plane's FB did not change.  Re-program
-+		 * any plane still bound to this CRTC before starting scanout so
-+		 * IDMA never fetches from IOVA 0x0.
-+		 */
-+		for (i = 0; i < DECON_WINDOWS_NR; i++) {
-+			struct drm_plane *p = &decon->planes[i].base;
-+
-+			if (decon->plane_win[i] < 0 && decon->dpp_regs[i] &&
-+			    p->state && p->state->crtc == &crtc->base &&
-+			    p->state->fb)
-+				decon_update_plane(crtc, &decon->planes[i]);
-+		}
-+		req |= decon->win_dirty;
-+
- 		for (i = 0; i < DECON_WINDOWS_NR; i++) {
- 			if (decon->plane_win[i] >= 0) {
- 				new_en |= DECON_WIN_EN_F(decon->plane_win[i]);
-@@ -1641,6 +1727,7 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
- 				 DECON_GLOBAL_CONTROL_DECON_EN_F,
- 				 DECON_GLOBAL_CONTROL_DECON_EN |
- 				 DECON_GLOBAL_CONTROL_DECON_EN_F);
-+		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
- 		{
- 			unsigned long flags;
- 
-@@ -1648,7 +1735,6 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
- 			decon_arm_trigger_locked(decon, true);
- 			spin_unlock_irqrestore(&decon->trig_lock, flags);
- 		}
--		writel(req, decon->regs + DECON_SHADOW_REG_UPDATE_REQ);
- 
- 		if (readl_poll_timeout(decon->regs + DECON_GLOBAL_CONTROL, val,
- 				       val & DECON_GLOBAL_CONTROL_RUN_STATUS,
-@@ -1657,14 +1743,7 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
- 
- 		decon->started = true;
- 		exynos_crtc_handle_event(crtc);
--		{
--			unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
--
--			if (vr && vr != decon->cur_vrefresh) {
--				decon->cur_vrefresh = vr;
--				samsung_dsim_update_vrefresh(decon->bridge, vr);
--			}
--		}
-+		decon_update_vrefresh(crtc);
- 		return;
- 	}
- 
-@@ -1717,17 +1796,7 @@ static void decon_atomic_flush(struct exynos_drm_crtc *crtc)
- 	}
- 
- 	exynos_crtc_handle_event(crtc);
--
--	{
--		unsigned int vr = drm_mode_vrefresh(&crtc->base.state->mode);
--
--		if (vr && vr != decon->cur_vrefresh) {
--			decon->cur_vrefresh = vr;
--			drm_calc_timestamping_constants(
--				&crtc->base, &crtc->base.state->adjusted_mode);
--			samsung_dsim_update_vrefresh(decon->bridge, vr);
--		}
--	}
-+	decon_update_vrefresh(crtc);
- }
- 
- static enum drm_mode_status decon_mode_valid(struct exynos_drm_crtc *crtc,
-@@ -1792,6 +1861,7 @@ static int decon_atomic_check(struct exynos_drm_crtc *crtc,
- 
- static const struct exynos_drm_crtc_ops decon_crtc_ops = {
- 	.atomic_enable		= decon_atomic_enable,
-+	.pre_disable		= decon_pre_disable,
- 	.atomic_disable		= decon_atomic_disable,
- 	.atomic_check		= decon_atomic_check,
- 	.enable_vblank		= decon_enable_vblank,
-@@ -1997,6 +2067,11 @@ static int decon_regs_show(struct seq_file *s, void *unused)
- {
- 	struct exynos9820_decon *decon = s->private;
- 
-+	if (!decon->enabled) {
-+		seq_puts(s, "disabled\n");
-+		return 0;
++	switch (mode) {
++	case REGULATOR_MODE_STANDBY:
++		op = 0x1 << S2MPS19_ENABLE_SHIFT;
++		break;
++	case REGULATOR_MODE_IDLE:
++		op = 0x2 << S2MPS19_ENABLE_SHIFT;
++		break;
++	case REGULATOR_MODE_NORMAL:
++		op = 0x3 << S2MPS19_ENABLE_SHIFT;
++		break;
++	default:
++		return -EINVAL;
 +	}
 +
- 	seq_printf(s,
- 		   "global=%#x trig=%#x te_cnt=%#x int_en=%#x int_pend=%#x frame=%#x shadow=%#x\n",
- 		   readl(decon->regs + DECON_GLOBAL_CONTROL),
-@@ -2245,16 +2320,6 @@ static int decon_probe(struct platform_device *pdev)
++	s2mps11->opmode[rdev_id] = op;
++
++	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &cur);
++	if (ret < 0)
++		return ret;
++
++	if (!(cur & rdev->desc->enable_mask))
++		return 0;
++
++	return regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
++				  rdev->desc->enable_mask, op);
++}
++
++static unsigned int s2mps19_regulator_get_mode(struct regulator_dev *rdev)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
++	if (ret < 0)
++		return REGULATOR_MODE_INVALID;
++
++	switch ((val & rdev->desc->enable_mask) >> S2MPS19_ENABLE_SHIFT) {
++	case 1:
++		return REGULATOR_MODE_STANDBY;
++	case 2:
++		return REGULATOR_MODE_IDLE;
++	case 3:
++		return REGULATOR_MODE_NORMAL;
++	default:
++		return REGULATOR_MODE_INVALID;
++	}
++}
++
++static const struct regulator_ops s2mps19_reg_ops = {
++	.list_voltage		= regulator_list_voltage_linear,
++	.map_voltage		= regulator_map_voltage_linear,
++	.is_enabled		= regulator_is_enabled_regmap,
++	.enable			= s2mps11_regulator_enable,
++	.disable		= regulator_disable_regmap,
++	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
++	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
++	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
++	.set_mode		= s2mps19_regulator_set_mode,
++	.get_mode		= s2mps19_regulator_get_mode,
++	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
++};
++
+ #define regulator_desc_s2mps19_ldo(num, min, step, ctrl) {	\
+ 	.name		= "LDO" #num "M",				\
+ 	.id		= S2MPS19_LDO##num,			\
+ 	.of_match	= of_match_ptr("LDO" #num "M"),		\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1136,7 +1227,8 @@ static const struct regulator_ops s2mpu02_buck_ops = {
+ 	.id		= S2MPS19_BUCK##num,			\
+ 	.of_match	= of_match_ptr("BUCK" #num "M"),		\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1233,7 +1325,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
+ 		.id		= S2MPS19_BB,
+ 		.of_match	= of_match_ptr("BBM"),
+ 		.regulators_node = of_match_ptr("regulators"),
+-		.ops		= &s2mps14_reg_ops,
++		.ops		= &s2mps19_reg_ops,
++		.of_map_mode	= s2mps19_of_map_mode,
+ 		.type		= REGULATOR_VOLTAGE,
+ 		.owner		= THIS_MODULE,
+ 		.min_uV		= S2MPS19_BB_MIN,
+@@ -1252,7 +1345,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
+ 	.id		= S2MPS20_LDO##num,			\
+ 	.of_match	= of_match_ptr("LDO" #num "S"),		\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1270,7 +1364,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
+ 	.id		= S2MPS20_BUCK##num,			\
+ 	.of_match	= of_match_ptr("BUCK" #num "S"),	\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1463,12 +1558,14 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 	case S2MPS19X:
+ 		rdev_num = ARRAY_SIZE(s2mps19_regulators);
+ 		regulators = s2mps19_regulators;
+-		BUILD_BUG_ON(ARRAY_SIZE(s2mps19_regulators) > S2MPS_REGULATOR_MAX);
++		BUILD_BUG_ON((unsigned int)S2MPS19_REGULATOR_MAX >
++			     (unsigned int)S2MPS_REGULATOR_MAX);
+ 		break;
+ 	case S2MPS20X:
+ 		rdev_num = ARRAY_SIZE(s2mps20_regulators);
+ 		regulators = s2mps20_regulators;
+-		BUILD_BUG_ON(ARRAY_SIZE(s2mps20_regulators) > S2MPS_REGULATOR_MAX);
++		BUILD_BUG_ON((unsigned int)S2MPS20_REGULATOR_MAX >
++			     (unsigned int)S2MPS_REGULATOR_MAX);
+ 		break;
+ 	case S2MPU02:
+ 		rdev_num = ARRAY_SIZE(s2mpu02_regulators);
+@@ -1496,13 +1593,25 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 	if (!rdata)
+ 		return -ENOMEM;
+ 
+-	for (i = 0; i < rdev_num; i++)
++	for (i = 0; i < rdev_num; i++) {
+ 		rdata[i].name = regulators[i].name;
++		rdata[i].desc = &regulators[i];
++		s2mps11->opmode[regulators[i].id] = regulators[i].enable_mask;
++	}
+ 
+ 	ret = s2mps11_pmic_dt_parse(pdev, rdata, s2mps11, rdev_num);
  	if (ret)
  		return ret;
  
--	/*
--	 * Bring-up: hold pd_dpu on from probe.  The bootloader left the
--	 * DECON scanning out; if this device stays runtime-suspended,
--	 * genpd sync_state powers pd_dpu off (via SMC) as soon as the
--	 * last consumer probes, wedging the kernel in the SMC call.
--	 */
--	ret = pm_runtime_resume_and_get(dev);
--	if (ret)
--		return ret;
--
- 	ret = component_add(dev, &decon_component_ops);
- 	return ret;
- }
-@@ -2262,7 +2327,6 @@ static int decon_probe(struct platform_device *pdev)
- static void decon_remove(struct platform_device *pdev)
- {
- 	component_del(&pdev->dev, &decon_component_ops);
--	pm_runtime_put(&pdev->dev);
- }
- 
- static int decon_runtime_suspend(struct device *dev)
-diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
-index 38ca190..f7c60e7 100644
---- a/drivers/firmware/psci/psci.c
-+++ b/drivers/firmware/psci/psci.c
-@@ -498,11 +498,20 @@ static noinstr int psci_suspend_finisher(unsigned long state)
- 	return psci_ops.cpu_suspend(power_state, pa_cpu_resume);
- }
- 
-+u32 exynos_cpupm_get_psci_state(u32 default_state);
-+u32 __weak exynos_cpupm_get_psci_state(u32 default_state)
-+{
-+	return default_state;
-+}
++	/*
++	 * Configure S2MPS19 PWREN_SEL1/2 matching Samsung s2mps19_regulator.c
++	 * so PWREN / PWREN_MIF hardware rail gating engages during SICD/SLEEP.
++	 */
++	if (s2mps11->dev_type == S2MPS19X) {
++		regmap_write(iodev->regmap_pmic, S2MPS19_PMIC_PWREN_SEL1, 0xbe);
++		regmap_write(iodev->regmap_pmic, S2MPS19_PMIC_PWREN_SEL2, 0x07);
++	}
 +
- int psci_cpu_suspend_enter(u32 state)
- {
- 	int ret;
+ 	platform_set_drvdata(pdev, s2mps11);
  
--	if (!psci_power_state_loses_context(state)) {
-+	state = exynos_cpupm_get_psci_state(state);
-+
-+	if (!psci_power_state_loses_context(state) &&
-+	    !(state & PSCI_0_2_POWER_STATE_AFFL_MASK)) {
- 		struct arm_cpuidle_irq_context context;
- 
- 		ct_cpuidle_enter();
+ 	config.dev = &pdev->dev;
 diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
 index 293035e9..e94aeaba 100644
 --- a/drivers/soc/samsung/exynos-pmu.c
@@ -2041,273 +3584,241 @@ index 293035e9..e94aeaba 100644
  		cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS_PMU_DYING,
  					  "soc/exynos-pmu:dying",
  					  exynos9820_cpuhp_pmu_starting,
-diff --git a/drivers/pinctrl/samsung/pinctrl-exynos.c b/drivers/pinctrl/samsung/pinctrl-exynos.c
-index 81fe0b08a..c7c597726 100644
---- a/drivers/pinctrl/samsung/pinctrl-exynos.c
-+++ b/drivers/pinctrl/samsung/pinctrl-exynos.c
-@@ -523,19 +523,30 @@ gs101_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
- static int exynos_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index 3bd8e221..c794b217 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -2066,6 +2066,7 @@ static int exynos_ufs_probe(struct platform_device *pdev)
+ 	} else if (of_device_is_compatible(dev->of_node, "samsung,exynos9820-ufs")) {
+ 		struct ufs_hba *hba = platform_get_drvdata(pdev);
+ 
++		hba->rpm_lvl = UFS_PM_LVL_5;
+ 		hba->spm_lvl = UFS_PM_LVL_5;
+ 	}
+ 
+@@ -2104,6 +2105,12 @@ static void exynos9820_ufs_set_adapt_length(struct exynos_ufs *ufs, u32 attr)
+ 
+ static int exynos9820_ufs_drv_init(struct exynos_ufs *ufs)
  {
- 	struct samsung_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
--	unsigned long bit = 1UL << (2 * bank->eint_offset + irqd->hwirq);
-+	unsigned int bit_num = 2 * bank->eint_offset + irqd->hwirq;
-+	unsigned int reg_idx = bit_num / 32;
-+	u32 bit = BIT(bit_num % 32);
- 
- 	pr_info("wake %s for irq %u (%s-%lu)\n", str_enabled_disabled(on),
- 		irqd->irq, bank->name, irqd->hwirq);
- 
-+	if (reg_idx >= MAX_WAKEUP_REG)
-+		return 0;
++	struct ufs_hba *hba = ufs->hba;
 +
- 	if (!on)
--		eint_wake_mask_values[0] |= bit;
-+		eint_wake_mask_values[reg_idx] |= bit;
- 	else
--		eint_wake_mask_values[0] &= ~bit;
-+		eint_wake_mask_values[reg_idx] &= ~bit;
- 
- 	return 0;
++	/* Enable clock gating, Hibern8 on idle, and runtime autosuspend */
++	hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
++		     UFSHCD_CAP_RPM_AUTOSUSPEND;
++
+ 	return exynos_ufs_shareability(ufs);
  }
  
-+u64 exynos_get_eint_wake_mask(void)
-+{
-+	return ((u64)eint_wake_mask_values[1] << 32) | eint_wake_mask_values[0];
-+}
-+EXPORT_SYMBOL_GPL(exynos_get_eint_wake_mask);
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index b06dae7e..384437d7 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -4368,11 +4368,25 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
+ 		dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(64);
+ 		dwc->gadget->ep0->maxpacket = 64;
+ 		dwc->gadget->speed = USB_SPEED_HIGH;
++#if IS_BUILTIN(CONFIG_PHY_EXYNOS5_USBDRD)
++		{
++			extern void exynos9820_usbdrd_pma_idle(bool idle);
 +
- static void
- exynos_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
- 				    struct exynos_irq_chip *irq_chip)
-@@ -629,6 +640,7 @@ static const struct exynos_irq_chip exynos7_wkup_irq_chip __initconst = {
- 		.irq_set_wake = exynos_wkup_irq_set_wake,
- 		.irq_request_resources = exynos_irq_request_resources,
- 		.irq_release_resources = exynos_irq_release_resources,
-+		.flags = IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
- 	},
- 	.eint_con = EXYNOS7_WKUP_ECON_OFFSET,
- 	.eint_mask = EXYNOS7_WKUP_EMASK_OFFSET,
-@@ -664,6 +676,7 @@ static const struct exynos_irq_chip gs101_wkup_irq_chip __initconst = {
- 		.irq_set_wake = gs101_wkup_irq_set_wake,
- 		.irq_request_resources = exynos_irq_request_resources,
- 		.irq_release_resources = exynos_irq_release_resources,
-+		.flags = IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND,
- 	},
- 	.eint_con = EXYNOS7_WKUP_ECON_OFFSET,
- 	.eint_mask = EXYNOS7_WKUP_EMASK_OFFSET,
-diff --git a/drivers/regulator/s2mps11.c b/drivers/regulator/s2mps11.c
-index 88a8c7f9..20698c88 100644
---- a/drivers/regulator/s2mps11.c
-+++ b/drivers/regulator/s2mps11.c
-@@ -43,6 +43,12 @@ struct s2mps11_info {
- 	 */
- 	DECLARE_BITMAP(suspend_state, S2MPS_REGULATOR_MAX);
++			exynos9820_usbdrd_pma_idle(true);
++		}
++#endif
+ 		break;
+ 	case DWC3_DSTS_FULLSPEED:
+ 		dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(64);
+ 		dwc->gadget->ep0->maxpacket = 64;
+ 		dwc->gadget->speed = USB_SPEED_FULL;
++#if IS_BUILTIN(CONFIG_PHY_EXYNOS5_USBDRD)
++		{
++			extern void exynos9820_usbdrd_pma_idle(bool idle);
++
++			exynos9820_usbdrd_pma_idle(true);
++		}
++#endif
+ 		break;
+ 	}
  
-+	/*
-+	 * Cached enable-mode bits [7:6] for S2MPS19/S2MPS20 regulators
-+	 * (PWREN=0x40, PWREN_MIF=0x80, ALWAYS_ON=0xc0).
-+	 */
-+	unsigned int opmode[S2MPS_REGULATOR_MAX];
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 957616a8..779ff8ee 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -173,6 +173,11 @@ struct samsung_dsim {
+ 	void *vrefresh_ctx;
+ 	unsigned int cur_vrefresh;
+ 
++	struct mutex hiber_lock;
++	struct delayed_work hiber_reenter_work;
++	bool hibernated;
++	bool hiber_owner_decon;
 +
- 	/*
- 	 * Array (size: number of regulators) with GPIO-s for external
- 	 * sleep control.
-@@ -255,13 +261,13 @@ static int s2mps11_regulator_enable(struct regulator_dev *rdev)
- 		if (test_bit(rdev_id, s2mps11->suspend_state))
- 			val = S2MPS19_ENABLE_SUSPEND;
- 		else
--			val = rdev->desc->enable_mask;
-+			val = s2mps11->opmode[rdev_id] ?: rdev->desc->enable_mask;
- 		break;
- 	case S2MPS20X:
- 		if (test_bit(rdev_id, s2mps11->suspend_state))
- 			val = S2MPS20_ENABLE_SUSPEND;
- 		else
--			val = rdev->desc->enable_mask;
-+			val = s2mps11->opmode[rdev_id] ?: rdev->desc->enable_mask;
- 		break;
- 	case S2MPU02:
- 		if (test_bit(rdev_id, s2mps11->suspend_state))
-@@ -1113,12 +1119,97 @@ static const struct regulator_ops s2mpu02_buck_ops = {
-  * anything, so the vendor leaves them out of its own table and no voltage
-  * range is known for them.  They are left out here for the same reason.
-  */
-+static unsigned int s2mps19_of_map_mode(unsigned int val)
-+{
-+	switch (val) {
-+	case 1: /* SEC_OPMODE_SUSPEND: gated by PWREN */
-+		return REGULATOR_MODE_STANDBY;
-+	case 2: /* SEC_OPMODE_MIF: gated by PWREN_MIF (SICD/MIF_SICD) */
-+		return REGULATOR_MODE_IDLE;
-+	case 3: /* SEC_OPMODE_ON: always on */
-+		return REGULATOR_MODE_NORMAL;
-+	default:
-+		return REGULATOR_MODE_INVALID;
-+	}
-+}
+ 	void *priv;
+ };
+ 
+@@ -188,5 +193,7 @@ int samsung_dsim_set_hs_clk_shadow(struct mipi_dsi_host *host,
+ 				   unsigned long hs_clk_hz);
+ void samsung_dsim_update_vrefresh(struct drm_bridge *bridge,
+ 				  unsigned int vrefresh);
++int samsung_dsim_enter_hiber(struct drm_bridge *bridge);
++int samsung_dsim_exit_hiber(struct drm_bridge *bridge);
+ 
+ #endif /* __SAMSUNG_DSIM__ */
+diff --git a/sound/soc/samsung/exynos9820-abox.c b/sound/soc/samsung/exynos9820-abox.c
+index 70d9951f..8c8d2508 100644
+--- a/sound/soc/samsung/exynos9820-abox.c
++++ b/sound/soc/samsung/exynos9820-abox.c
+@@ -37,7 +37,9 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/sizes.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -165,6 +167,9 @@ struct abox {
+ 	int dram_users;
+ };
+ 
++static int abox_pm_get(struct abox *abox);
++static void abox_pm_put(struct abox *abox);
 +
-+static int s2mps19_regulator_set_mode(struct regulator_dev *rdev,
-+				      unsigned int mode)
-+{
-+	struct s2mps11_info *s2mps11 = rdev_get_drvdata(rdev);
-+	int rdev_id = rdev_get_id(rdev);
-+	unsigned int op, cur;
-+	int ret;
-+
-+	switch (mode) {
-+	case REGULATOR_MODE_STANDBY:
-+		op = 0x1 << S2MPS19_ENABLE_SHIFT;
-+		break;
-+	case REGULATOR_MODE_IDLE:
-+		op = 0x2 << S2MPS19_ENABLE_SHIFT;
-+		break;
-+	case REGULATOR_MODE_NORMAL:
-+		op = 0x3 << S2MPS19_ENABLE_SHIFT;
-+		break;
-+	default:
-+		return -EINVAL;
-+	}
-+
-+	s2mps11->opmode[rdev_id] = op;
-+
-+	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &cur);
+ static struct abox_port *abox_port(struct abox *abox,
+ 				   struct snd_pcm_substream *substream)
+ {
+@@ -327,6 +332,10 @@ static int abox_pcm_open(struct snd_soc_component *component,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	ret = abox_pm_get(abox);
 +	if (ret < 0)
 +		return ret;
 +
-+	if (!(cur & rdev->desc->enable_mask))
-+		return 0;
-+
-+	return regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
-+				  rdev->desc->enable_mask, op);
-+}
-+
-+static unsigned int s2mps19_regulator_get_mode(struct regulator_dev *rdev)
+ 	abox_stream(abox, substream)->substream = substream;
+ 	abox_dram(abox, true);
+ 	return 0;
+@@ -343,6 +352,7 @@ static int abox_pcm_close(struct snd_soc_component *component,
+ 	abox_clock_put(abox, port, s);
+ 	abox_dram(abox, false);
+ 	s->substream = NULL;
++	abox_pm_put(abox);
+ 	return 0;
+ }
+ 
+@@ -625,19 +635,65 @@ static struct snd_soc_dai_driver abox_dais[] = {
+ 		      ABOX_UAIF_STREAM("UAIF1 Capture", ABOX_RATES)),
+ };
+ 
++static int abox_pm_get(struct abox *abox)
 +{
-+	unsigned int val;
 +	int ret;
 +
-+	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
++	ret = pm_runtime_resume_and_get(abox->dev);
 +	if (ret < 0)
-+		return REGULATOR_MODE_INVALID;
++		return ret;
 +
-+	switch ((val & rdev->desc->enable_mask) >> S2MPS19_ENABLE_SHIFT) {
-+	case 1:
-+		return REGULATOR_MODE_STANDBY;
-+	case 2:
-+		return REGULATOR_MODE_IDLE;
-+	case 3:
-+		return REGULATOR_MODE_NORMAL;
-+	default:
-+		return REGULATOR_MODE_INVALID;
++	ret = clk_prepare(abox->aclk);
++	if (ret) {
++		pm_runtime_put_sync(abox->dev);
++		return ret;
 +	}
++
++	return 0;
 +}
 +
-+static const struct regulator_ops s2mps19_reg_ops = {
-+	.list_voltage		= regulator_list_voltage_linear,
-+	.map_voltage		= regulator_map_voltage_linear,
-+	.is_enabled		= regulator_is_enabled_regmap,
-+	.enable			= s2mps11_regulator_enable,
-+	.disable		= regulator_disable_regmap,
-+	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
-+	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
-+	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
-+	.set_mode		= s2mps19_regulator_set_mode,
-+	.get_mode		= s2mps19_regulator_get_mode,
-+	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
++static void abox_pm_put(struct abox *abox)
++{
++	clk_unprepare(abox->aclk);
++	pm_runtime_put_sync(abox->dev);
++}
++
+ static void abox_stop_all(void *data)
+ {
+ 	struct abox *abox = data;
+ 	int p, i;
+ 
++	if (abox_pm_get(abox) < 0)
++		return;
+ 	for (p = 0; p < ARRAY_SIZE(abox->port); p++) {
+ 		for (i = 0; i < ARRAY_SIZE(abox->port[p].stream); i++) {
+ 			hrtimer_cancel(&abox->port[p].stream[i].timer);
+ 			abox_dma_stop(abox, abox->port[p].stream[i].dma);
+ 		}
+ 	}
++	abox_pm_put(abox);
+ }
+ 
++static void abox_pm_disable(void *data)
++{
++	pm_runtime_disable(data);
++}
++
++static int abox_runtime_resume(struct device *dev)
++{
++	pinctrl_pm_select_default_state(dev);
++	return 0;
++}
++
++static int abox_runtime_suspend(struct device *dev)
++{
++	return 0;
++}
++
++static const struct dev_pm_ops abox_pm_ops = {
++	RUNTIME_PM_OPS(abox_runtime_suspend, abox_runtime_resume, NULL)
 +};
 +
- #define regulator_desc_s2mps19_ldo(num, min, step, ctrl) {	\
- 	.name		= "LDO" #num "M",				\
- 	.id		= S2MPS19_LDO##num,			\
- 	.of_match	= of_match_ptr("LDO" #num "M"),		\
- 	.regulators_node = of_match_ptr("regulators"),		\
--	.ops		= &s2mps14_reg_ops,			\
-+	.ops		= &s2mps19_reg_ops,			\
-+	.of_map_mode	= s2mps19_of_map_mode,			\
- 	.type		= REGULATOR_VOLTAGE,			\
- 	.owner		= THIS_MODULE,				\
- 	.min_uV		= min,					\
-@@ -1136,7 +1227,8 @@ static const struct regulator_ops s2mpu02_buck_ops = {
- 	.id		= S2MPS19_BUCK##num,			\
- 	.of_match	= of_match_ptr("BUCK" #num "M"),		\
- 	.regulators_node = of_match_ptr("regulators"),		\
--	.ops		= &s2mps14_reg_ops,			\
-+	.ops		= &s2mps19_reg_ops,			\
-+	.of_map_mode	= s2mps19_of_map_mode,			\
- 	.type		= REGULATOR_VOLTAGE,			\
- 	.owner		= THIS_MODULE,				\
- 	.min_uV		= min,					\
-@@ -1233,7 +1325,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
- 		.id		= S2MPS19_BB,
- 		.of_match	= of_match_ptr("BBM"),
- 		.regulators_node = of_match_ptr("regulators"),
--		.ops		= &s2mps14_reg_ops,
-+		.ops		= &s2mps19_reg_ops,
-+		.of_map_mode	= s2mps19_of_map_mode,
- 		.type		= REGULATOR_VOLTAGE,
- 		.owner		= THIS_MODULE,
- 		.min_uV		= S2MPS19_BB_MIN,
-@@ -1252,7 +1345,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
- 	.id		= S2MPS20_LDO##num,			\
- 	.of_match	= of_match_ptr("LDO" #num "S"),		\
- 	.regulators_node = of_match_ptr("regulators"),		\
--	.ops		= &s2mps14_reg_ops,			\
-+	.ops		= &s2mps19_reg_ops,			\
-+	.of_map_mode	= s2mps19_of_map_mode,			\
- 	.type		= REGULATOR_VOLTAGE,			\
- 	.owner		= THIS_MODULE,				\
- 	.min_uV		= min,					\
-@@ -1270,7 +1364,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
- 	.id		= S2MPS20_BUCK##num,			\
- 	.of_match	= of_match_ptr("BUCK" #num "S"),	\
- 	.regulators_node = of_match_ptr("regulators"),		\
--	.ops		= &s2mps14_reg_ops,			\
-+	.ops		= &s2mps19_reg_ops,			\
-+	.of_map_mode	= s2mps19_of_map_mode,			\
- 	.type		= REGULATOR_VOLTAGE,			\
- 	.owner		= THIS_MODULE,				\
- 	.min_uV		= min,					\
-@@ -1463,12 +1558,14 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
- 	case S2MPS19X:
- 		rdev_num = ARRAY_SIZE(s2mps19_regulators);
- 		regulators = s2mps19_regulators;
--		BUILD_BUG_ON(ARRAY_SIZE(s2mps19_regulators) > S2MPS_REGULATOR_MAX);
-+		BUILD_BUG_ON((unsigned int)S2MPS19_REGULATOR_MAX >
-+			     (unsigned int)S2MPS_REGULATOR_MAX);
- 		break;
- 	case S2MPS20X:
- 		rdev_num = ARRAY_SIZE(s2mps20_regulators);
- 		regulators = s2mps20_regulators;
--		BUILD_BUG_ON(ARRAY_SIZE(s2mps20_regulators) > S2MPS_REGULATOR_MAX);
-+		BUILD_BUG_ON((unsigned int)S2MPS20_REGULATOR_MAX >
-+			     (unsigned int)S2MPS_REGULATOR_MAX);
- 		break;
- 	case S2MPU02:
- 		rdev_num = ARRAY_SIZE(s2mpu02_regulators);
-@@ -1496,13 +1593,25 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
- 	if (!rdata)
- 		return -ENOMEM;
+ static int abox_port_init(struct abox *abox, unsigned int p)
+ {
+ 	struct abox_port *port = &abox->port[p];
+@@ -683,8 +739,7 @@ static int abox_probe(struct platform_device *pdev)
+ 	if (IS_ERR(abox->sfr))
+ 		return PTR_ERR(abox->sfr);
  
--	for (i = 0; i < rdev_num; i++)
-+	for (i = 0; i < rdev_num; i++) {
- 		rdata[i].name = regulators[i].name;
-+		rdata[i].desc = &regulators[i];
-+		s2mps11->opmode[regulators[i].id] = regulators[i].enable_mask;
-+	}
+-	/* the bus clock has to run before the first register access */
+-	abox->aclk = devm_clk_get_enabled(dev, "aclk");
++	abox->aclk = devm_clk_get(dev, "aclk");
+ 	if (IS_ERR(abox->aclk))
+ 		return dev_err_probe(dev, PTR_ERR(abox->aclk), "no bus clock\n");
  
- 	ret = s2mps11_pmic_dt_parse(pdev, rdata, s2mps11, rdev_num);
+@@ -701,14 +756,28 @@ static int abox_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, abox);
+ 
+-	ret = devm_add_action_or_reset(dev, abox_stop_all, abox);
++	pm_runtime_set_suspended(dev);
++	pm_runtime_enable(dev);
++	ret = devm_add_action_or_reset(dev, abox_pm_disable, dev);
  	if (ret)
  		return ret;
  
-+	/*
-+	 * Configure S2MPS19 PWREN_SEL1/2 matching Samsung s2mps19_regulator.c
-+	 * so PWREN / PWREN_MIF hardware rail gating engages during SICD/SLEEP.
-+	 */
-+	if (s2mps11->dev_type == S2MPS19X) {
-+		regmap_write(iodev->regmap_pmic, S2MPS19_PMIC_PWREN_SEL1, 0xbe);
-+		regmap_write(iodev->regmap_pmic, S2MPS19_PMIC_PWREN_SEL2, 0x07);
++	ret = abox_pm_get(abox);
++	if (ret < 0)
++		return ret;
++
+ 	dev_dbg(dev, "ABOX version %08x\n", readl(abox->sfr + 0x4));
+ 
+-	return devm_snd_soc_register_component(dev, &abox_component, abox_dais,
+-					       ARRAY_SIZE(abox_dais));
++	ret = devm_add_action_or_reset(dev, abox_stop_all, abox);
++	if (ret) {
++		abox_pm_put(abox);
++		return ret;
 +	}
 +
- 	platform_set_drvdata(pdev, s2mps11);
++	ret = devm_snd_soc_register_component(dev, &abox_component, abox_dais,
++					      ARRAY_SIZE(abox_dais));
++	abox_pm_put(abox);
++	return ret;
+ }
  
- 	config.dev = &pdev->dev;
+ static const struct of_device_id abox_of_match[] = {
+@@ -722,6 +791,7 @@ static struct platform_driver abox_driver = {
+ 	.driver = {
+ 		.name = "exynos9820-abox",
+ 		.of_match_table = abox_of_match,
++		.pm = pm_ptr(&abox_pm_ops),
+ 	},
+ };
+ module_platform_driver(abox_driver);
