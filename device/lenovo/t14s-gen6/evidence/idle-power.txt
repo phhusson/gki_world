@@ -759,3 +759,29 @@ Pass 33 (Neon #4 + #5: zero all 24 cmd-db BCMs + 6 non-BCM SLEEP votes + SMEM sc
     - Completely rules out apps_rsc (DRV 2) BCM/ARC/XO votes, ADSP, CDSP, and
       MDSS_RSCC as the blocker: a 547 MHz DDR floor (CP IDX 2) is held by
       something outside apps_rsc (likely PCIe/other DRV/AOP floor).
+
+Pass 34 (nopcie DT + RSC_DRV_PCIE + TCS2 zeroed + qcadsp8380/qcpep8380 scan):
+  1. boot-linux-nopcie-z.itb (latest Image.gz + initramfs-devmem.cpio.gz +
+     x1e78100-lenovo-thinkpad-t14s-gkiw-tcs-nopcie.dtb):
+     - RSC_DRV_PCIE initialized (0x010f0124=0x2).
+     - Note: gcc_pcie_6a_gdsc, gcc_pcie_6_phy_gdsc, gcc_pcie_4_gdsc, and
+       gcc_pcie_4_phy_gdsc remained "on" (left on by bootloader; disabled DT
+       nodes weren't claimed to gate them off).
+     - TCS2 had 7 commands (en=0x7f): cmd0=0x50004 (SH0=0x201182f9),
+       cmd1=0x50008 (SH1=0x6014817c), cmd2..6 already 0x40000000/0.
+     - 25s clean idle (adsp/cdsp stopped, display blanked, USB suspended,
+       TCS2 cmd0/1 zeroed at start):
+       * DDR sat at 547 MHz 100.0% of the entire 25s (+480.3M ticks = 25.01s),
+         2092 MHz +0 ticks, 200 MHz +0 ticks, cxsd=0, aosd=0, ddr=0.
+       * apss stayed 84 -> 84 (tcs-nopcie.dtb predated cluster_cl5 only).
+       * END_TCS flipped 0x0/0x40000000 -> 0x40000000/0x0 (rpmh_flush).
+  2. Offline scan of qcadsp8380.mbn & qcpep8380.sys & qcpep.wd8380.inf:
+     - qcadsp8380.mbn references gcc_pcie_rscc_{ahb,xo}_clk and
+       RPMH_DDRAUX_DDR_AUX_ACA_VOTE (plus {class: bcm/clock, ...}), though ADSP
+       was stopped during idle25_z and DDR still sat at 547 MHz.
+     - qcpep8380.sys has {class: lpm_mon, type: %ls, dur: %d, flush: %d,
+       ts_adj: %d%s} (AOP LPM blocker monitor, untested) and UTF-16LE keys
+       DDRFrequencyFloorMHz, LaggDdrFloorMhzAC, LaggDdrFloorMhzDC,
+       ExemptPStateSlpmBlockingComponents.
+     - qcpep.wd8380.inf sets DisableClusterLpm=0x0, DisableSystemLPM=0x2,
+       SelectivelyEnableDdrPerfMode=0x1, DDRPerfModeCpuFreqThresholdMhz=2600.
