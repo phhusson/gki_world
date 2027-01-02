@@ -39,6 +39,7 @@ if [ -d "$KERNEL/.git" ]; then
 	for p in \
 		"$ROOT/soc/qcom/linux/patches/0008-firmware-qcom-scm-qseecom-transport.patch" \
 		"$ROOT/soc/qcom/linux/patches/0009-power-qcom-smbx-charge-behaviour.patch" \
+		"$ROOT/soc/qcom/linux/patches/0010-misc-fastrpc-freezable-wait.patch" \
 		"$DEV/linux/patches"/*.patch; do
 		[ -f "$p" ] || continue
 		if git -C "$KERNEL" apply --reverse --check "$p" >/dev/null 2>&1; then
