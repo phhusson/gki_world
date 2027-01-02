@@ -1,0 +1,322 @@
+diff --git a/drivers/media/platform/qcom/venus/core.h b/drivers/media/platform/qcom/venus/core.h
+index 497e8f502..08edb632d 100644
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -525,6 +543,15 @@ struct venus_inst {
+ 	unsigned int pic_struct;
+ 	bool next_buf_last;
+ 	bool drain_active;
++	bool secure;
++	void *extradata_va;
++	dma_addr_t extradata_da;
++	size_t extradata_alloc;
++	size_t extradata_stride;
++	struct v4l2_ctrl_hdr10_mastering_display hdr10_mdcv;
++	struct v4l2_ctrl_hdr10_cll_info hdr10_cll;
++	bool has_hdr10_mdcv;
++	bool has_hdr10_cll;
+ 	enum venus_inst_modes flags;
+ 	struct ida dpb_ids;
+ };
+diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
+index 7f370caac..c83ee82de 100644
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -530,6 +577,16 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 			fdata.buffer_type = inst->opb_buftype;
+ 		fdata.filled_len = 0;
+ 		fdata.offset = 0;
++		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
++		    inst->extradata_va && vb->index < VB2_MAX_FRAME) {
++			u8 *ed = (u8 *)inst->extradata_va +
++				 vb->index * inst->extradata_stride;
++
++			memset(ed, 0, sizeof(struct hfi_extradata_header));
++			fdata.extradata_addr = inst->extradata_da +
++					       vb->index * inst->extradata_stride;
++			fdata.extradata_size = inst->extradata_stride;
++		}
+ 	}
+ 
+ 	return hfi_session_process_buf(inst, &fdata);
+diff --git a/drivers/media/platform/qcom/venus/hfi_cmds.c b/drivers/media/platform/qcom/venus/hfi_cmds.c
+index 3ae063094..cbb9e1a75 100644
+--- a/drivers/media/platform/qcom/venus/hfi_cmds.c
++++ b/drivers/media/platform/qcom/venus/hfi_cmds.c
+@@ -580,7 +587,9 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
+ 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*en);
+ 		break;
+ 	}
+-	case HFI_PROPERTY_PARAM_VDEC_THUMBNAIL_MODE: {
++	case HFI_PROPERTY_PARAM_VDEC_THUMBNAIL_MODE:
++	case HFI_PROPERTY_PARAM_VDEC_MASTERING_DISPLAY_COLOUR_SEI_EXTRADATA:
++	case HFI_PROPERTY_PARAM_VDEC_CONTENT_LIGHT_LEVEL_SEI_EXTRADATA: {
+ 		struct hfi_enable *in = pdata, *en = prop_data;
+ 
+ 		en->enable = in->enable;
+diff --git a/drivers/media/platform/qcom/venus/hfi_helper.h b/drivers/media/platform/qcom/venus/hfi_helper.h
+index f44059f19..bf517b7f6 100644
+--- a/drivers/media/platform/qcom/venus/hfi_helper.h
++++ b/drivers/media/platform/qcom/venus/hfi_helper.h
+@@ -105,6 +105,8 @@
+ #define HFI_EXTRADATA_STREAM_USERDATA			0x0000000e
+ #define HFI_EXTRADATA_FRAME_QP				0x0000000f
+ #define HFI_EXTRADATA_FRAME_BITS_INFO			0x00000010
++#define HFI_EXTRADATA_MASTERING_DISPLAY_COLOUR_SEI	0x00000015
++#define HFI_EXTRADATA_CONTENT_LIGHT_LEVEL_SEI		0x00000016
+ #define HFI_EXTRADATA_MULTISLICE_INFO			0x7f100000
+ #define HFI_EXTRADATA_NUM_CONCEALED_MB			0x7f100001
+ #define HFI_EXTRADATA_INDEX				0x7f100002
+@@ -178,6 +180,8 @@
+ #define HFI_PROPERTY_PARAM_VDEC_FRAME_QP_EXTRADATA		0x1203018
+ #define HFI_PROPERTY_PARAM_VDEC_FRAME_BITS_INFO_EXTRADATA	0x1203019
+ #define HFI_PROPERTY_PARAM_VDEC_SCS_THRESHOLD			0x120301a
++#define HFI_PROPERTY_PARAM_VDEC_MASTERING_DISPLAY_COLOUR_SEI_EXTRADATA	0x120301e
++#define HFI_PROPERTY_PARAM_VDEC_CONTENT_LIGHT_LEVEL_SEI_EXTRADATA	0x120301f
+ 
+ /*
+  * HFI_PROPERTY_CONFIG_VDEC_OX_START
+diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
+index 27cb02442..a838f9ffa 100644
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -723,6 +749,24 @@ static int vdec_set_properties(struct venus_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
++	/* Best-effort: ask firmware for HDR10 SEI extradata on HEVC. */
++	if (inst->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC && IS_V3(inst->core)) {
++		int ed_ret;
++
++		ed_ret = hfi_session_set_property(
++			inst,
++			HFI_PROPERTY_PARAM_VDEC_MASTERING_DISPLAY_COLOUR_SEI_EXTRADATA,
++			&en);
++		dev_info(inst->core->dev_dec,
++			 "hdr10 mdcv extradata prop ret=%d\n", ed_ret);
++		ed_ret = hfi_session_set_property(
++			inst,
++			HFI_PROPERTY_PARAM_VDEC_CONTENT_LIGHT_LEVEL_SEI_EXTRADATA,
++			&en);
++		dev_info(inst->core->dev_dec,
++			 "hdr10 cll extradata prop ret=%d\n", ed_ret);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1086,6 +1152,24 @@ static int vdec_start_capture(struct venus_inst *inst)
+ 	if (ret)
+ 		goto free_dpb_bufs;
+ 
++	if (IS_V3(inst->core) && !inst->extradata_va &&
++	    inst->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC && !inst->secure) {
++		size_t stride = SZ_4K;
++		size_t total = VB2_MAX_FRAME * stride;
++
++		inst->extradata_va = dma_alloc_coherent(inst->core->dev,
++							total,
++							&inst->extradata_da,
++							GFP_KERNEL);
++		if (inst->extradata_va) {
++			inst->extradata_alloc = total;
++			inst->extradata_stride = stride;
++			dev_info(inst->core->dev_dec,
++				 "hdr10 extradata buf da=%pad size=%zu\n",
++				 &inst->extradata_da, total);
++		}
++	}
++
+ 	ret = venus_helper_process_initial_cap_bufs(inst);
+ 	if (ret)
+ 		goto free_dpb_bufs;
+@@ -1336,6 +1420,14 @@ static void vdec_session_release(struct venus_inst *inst)
+ 		hfi_session_abort(inst);
+ 
+ 	venus_helper_free_dpb_bufs(inst);
++	if (inst->extradata_va) {
++		dma_free_coherent(inst->core->dev, inst->extradata_alloc,
++				  inst->extradata_va, inst->extradata_da);
++		inst->extradata_va = NULL;
++		inst->extradata_da = 0;
++		inst->extradata_alloc = 0;
++		inst->extradata_stride = 0;
++	}
+ 	venus_pm_load_scale(inst);
+ 	INIT_LIST_HEAD(&inst->registeredbufs);
+ 	mutex_unlock(&inst->lock);
+@@ -1407,6 +1499,86 @@ static const struct vb2_ops vdec_vb2_ops = {
+ 	.buf_queue = vdec_vb2_buf_queue,
+ };
+ 
++static void vdec_parse_hdr10_extradata(struct venus_inst *inst, u32 buf_idx)
++{
++	struct device *dev = inst->core->dev_dec;
++	size_t off = 0;
++	u8 *base;
++
++	if (!inst->extradata_va || buf_idx >= VB2_MAX_FRAME)
++		return;
++
++	base = (u8 *)inst->extradata_va + buf_idx * inst->extradata_stride;
++
++	while (off + sizeof(struct hfi_extradata_header) <= inst->extradata_stride) {
++		struct hfi_extradata_header *eh =
++			(struct hfi_extradata_header *)(base + off);
++
++		if (eh->type == HFI_EXTRADATA_NONE ||
++		    eh->size < sizeof(*eh) ||
++		    off + eh->size > inst->extradata_stride)
++			break;
++
++		if (eh->type == HFI_EXTRADATA_MASTERING_DISPLAY_COLOUR_SEI &&
++		    eh->data_size >= sizeof(struct hfi_mastering_display_colour_sei_payload)) {
++			struct hfi_mastering_display_colour_sei_payload *p =
++				(struct hfi_mastering_display_colour_sei_payload *)eh->data;
++			/* HEVC SEI / Venus HFI order is G, B, R; V4L2 is R, G, B. */
++			struct v4l2_ctrl_hdr10_mastering_display md = {
++				.display_primaries_x = {
++					p->display_primaries_x[2],
++					p->display_primaries_x[0],
++					p->display_primaries_x[1],
++				},
++				.display_primaries_y = {
++					p->display_primaries_y[2],
++					p->display_primaries_y[0],
++					p->display_primaries_y[1],
++				},
++				.white_point_x = p->white_point_x,
++				.white_point_y = p->white_point_y,
++				.max_display_mastering_luminance =
++					p->max_display_mastering_luminance,
++				.min_display_mastering_luminance =
++					p->min_display_mastering_luminance,
++			};
++
++			if (!inst->has_hdr10_mdcv ||
++			    memcmp(&inst->hdr10_mdcv, &md, sizeof(md))) {
++				inst->hdr10_mdcv = md;
++				inst->has_hdr10_mdcv = true;
++				dev_info(dev,
++					 "hdr10 mdcv: p0=(%u,%u) p1=(%u,%u) p2=(%u,%u) wp=(%u,%u) luma=[%u..%u]\n",
++					 md.display_primaries_x[0], md.display_primaries_y[0],
++					 md.display_primaries_x[1], md.display_primaries_y[1],
++					 md.display_primaries_x[2], md.display_primaries_y[2],
++					 md.white_point_x, md.white_point_y,
++					 md.min_display_mastering_luminance,
++					 md.max_display_mastering_luminance);
++			}
++		} else if (eh->type == HFI_EXTRADATA_CONTENT_LIGHT_LEVEL_SEI &&
++			   eh->data_size >= sizeof(struct hfi_content_light_level_sei_payload)) {
++			struct hfi_content_light_level_sei_payload *p =
++				(struct hfi_content_light_level_sei_payload *)eh->data;
++			struct v4l2_ctrl_hdr10_cll_info cll = {
++				.max_content_light_level = p->max_content_light,
++				.max_pic_average_light_level = p->max_pic_average_light,
++			};
++
++			if (!inst->has_hdr10_cll ||
++			    memcmp(&inst->hdr10_cll, &cll, sizeof(cll))) {
++				inst->hdr10_cll = cll;
++				inst->has_hdr10_cll = true;
++				dev_info(dev, "hdr10 cll: max_cll=%u max_fall=%u\n",
++					 cll.max_content_light_level,
++					 cll.max_pic_average_light_level);
++			}
++		}
++
++		off += eh->size;
++	}
++}
++
+ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
+ 			  u32 tag, u32 bytesused, u32 data_offset, u32 flags,
+ 			  u32 hfi_flags, u64 timestamp_us)
+@@ -1439,6 +1611,9 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
+ 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
+ 		vbuf->sequence = inst->sequence_cap++;
+ 
++		if (hfi_flags & HFI_BUFFERFLAG_EXTRADATA)
++			vdec_parse_hdr10_extradata(inst, vb->index);
++
+ 		if (vbuf->flags & V4L2_BUF_FLAG_LAST) {
+ 			const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
+ 
+diff --git a/drivers/media/platform/qcom/venus/vdec_ctrls.c b/drivers/media/platform/qcom/venus/vdec_ctrls.c
+index 36ed955b0..7f4894a6f 100644
+--- a/drivers/media/platform/qcom/venus/vdec_ctrls.c
++++ b/drivers/media/platform/qcom/venus/vdec_ctrls.c
+@@ -81,6 +91,14 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+ 		if (!ret)
+ 			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
+ 		break;
++	case V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY:
++		memcpy(ctrl->p_new.p_hdr10_mastering,
++		       &inst->hdr10_mdcv, sizeof(inst->hdr10_mdcv));
++		break;
++	case V4L2_CID_COLORIMETRY_HDR10_CLL_INFO:
++		memcpy(ctrl->p_new.p_hdr10_cll,
++		       &inst->hdr10_cll, sizeof(inst->hdr10_cll));
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -95,10 +113,20 @@ static const struct v4l2_ctrl_ops vdec_ctrl_ops = {
+ 
+ int vdec_ctrl_init(struct venus_inst *inst)
+ {
++	struct v4l2_ctrl_config secure_cfg = {
++		.ops = &vdec_ctrl_ops,
++		.id = V4L2_CID_MPEG_VIDC_VIDEO_SECURE,
++		.name = "Secure mode",
++		.type = V4L2_CTRL_TYPE_BOOLEAN,
++		.min = 0,
++		.max = 1,
++		.step = 1,
++		.def = 0,
++	};
+ 	struct v4l2_ctrl *ctrl;
+ 	int ret;
+ 
+-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 12);
++	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 15);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -179,6 +207,36 @@ int vdec_ctrl_init(struct venus_inst *inst)
+ 			  V4L2_CID_MPEG_VIDEO_DEC_CONCEAL_COLOR, 0,
+ 			  0xffffffffffffLL, 1, 0x8000800010LL);
+ 
++	static const struct v4l2_ctrl_hdr10_cll_info def_cll = {};
++	static const struct v4l2_ctrl_hdr10_mastering_display def_mdcv = {
++		.display_primaries_x = { 35400, 8500, 6550 },
++		.display_primaries_y = { 14600, 39850, 2300 },
++		.white_point_x = 15635,
++		.white_point_y = 16450,
++		.max_display_mastering_luminance = 10000000,
++		.min_display_mastering_luminance = 50,
++	};
++
++	v4l2_ctrl_new_custom(&inst->ctrl_handler, &secure_cfg, NULL);
++
++	ctrl = v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &vdec_ctrl_ops,
++					  V4L2_CID_COLORIMETRY_HDR10_CLL_INFO,
++					  v4l2_ctrl_ptr_create((void *)&def_cll),
++					  v4l2_ctrl_ptr_create(NULL),
++					  v4l2_ctrl_ptr_create(NULL));
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE |
++			       V4L2_CTRL_FLAG_READ_ONLY;
++
++	ctrl = v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &vdec_ctrl_ops,
++					  V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY,
++					  v4l2_ctrl_ptr_create((void *)&def_mdcv),
++					  v4l2_ctrl_ptr_create(NULL),
++					  v4l2_ctrl_ptr_create(NULL));
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE |
++			       V4L2_CTRL_FLAG_READ_ONLY;
++
+ 	ret = inst->ctrl_handler.error;
+ 	if (ret) {
+ 		v4l2_ctrl_handler_free(&inst->ctrl_handler);
