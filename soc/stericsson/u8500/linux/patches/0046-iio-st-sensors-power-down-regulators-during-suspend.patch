@@ -1,0 +1,234 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] iio: st_sensors: disable vdd/vddio supplies during system suspend
+
+st_sensors_power_enable() used devm_regulator_bulk_get_enable(), keeping
+sensor vdd/vddio regulators (V-DISPLAY 2.8 V and VEXTSUPPLY3 3.4 V on
+Sony Xperia U) powered continuously throughout system suspend (+0.76 mA /
++3.3 mW).
+
+Switch to devm_regulator_bulk_get() + regulator_bulk_enable() with a
+devm cleanup action, export st_sensors_pm_ops (disabling the sensor and
+its supplies on suspend, then re-enabling supplies and reinitializing the
+device registers via extracted st_sensors_reinit_hw() on resume without
+re-parsing DT/devm allocations), and wire it into st-accel-i2c and
+st-magn-i2c.
+
+---
+--- a/include/linux/iio/common/st_sensors.h
++++ b/include/linux/iio/common/st_sensors.h
+@@ -244,6 +244,9 @@
+ 	struct st_sensor_settings *sensor_settings;
+ 	struct st_sensor_fullscale_avl *current_fullscale;
+ 	struct regmap *regmap;
++	struct regulator_bulk_data supplies[2];
++	bool supplies_enabled;
++	bool suspended_enabled;
+ 
+ 	bool enabled;
+ 
+@@ -290,6 +293,7 @@
+ int st_sensors_set_axis_enable(struct iio_dev *indio_dev, u8 axis_enable);
+ 
+ int st_sensors_power_enable(struct iio_dev *indio_dev);
++extern const struct dev_pm_ops st_sensors_pm_ops;
+ 
+ int st_sensors_debugfs_reg_access(struct iio_dev *indio_dev,
+ 				  unsigned reg, unsigned writeval,
+--- a/drivers/iio/common/st_sensors/st_sensors_core.c
++++ b/drivers/iio/common/st_sensors/st_sensors_core.c
+@@ -13,6 +13,7 @@
+ #include <linux/delay.h>
+ #include <linux/iio/iio.h>
+ #include <linux/mutex.h>
++#include <linux/pm.h>
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/regmap.h>
+@@ -220,23 +221,95 @@
+ EXPORT_SYMBOL_NS(st_sensors_set_axis_enable, "IIO_ST_SENSORS");
+ 
+ 
++static void st_sensors_power_disable(void *data)
++{
++	struct st_sensor_data *sdata = data;
++
++	if (sdata->supplies_enabled) {
++		regulator_bulk_disable(ARRAY_SIZE(sdata->supplies),
++				       sdata->supplies);
++		sdata->supplies_enabled = false;
++	}
++}
++
+ int st_sensors_power_enable(struct iio_dev *indio_dev)
+ {
+-	static const char * const regulator_names[] = { "vdd", "vddio" };
++	struct st_sensor_data *sdata = iio_priv(indio_dev);
+ 	struct device *parent = indio_dev->dev.parent;
+ 	int err;
+ 
++	sdata->supplies[0].supply = "vdd";
++	sdata->supplies[1].supply = "vddio";
++
+ 	/* Regulators not mandatory, but if requested we should enable them. */
+-	err = devm_regulator_bulk_get_enable(parent,
+-					     ARRAY_SIZE(regulator_names),
+-					     regulator_names);
++	err = devm_regulator_bulk_get(parent, ARRAY_SIZE(sdata->supplies),
++				      sdata->supplies);
++	if (err)
++		return dev_err_probe(parent, err, "unable to get supplies\n");
++
++	err = regulator_bulk_enable(ARRAY_SIZE(sdata->supplies),
++				    sdata->supplies);
+ 	if (err)
+ 		return dev_err_probe(parent, err, "unable to enable supplies\n");
+ 
+-	return 0;
++	sdata->supplies_enabled = true;
++
++	return devm_add_action_or_reset(parent, st_sensors_power_disable,
++					sdata);
+ }
+ EXPORT_SYMBOL_NS(st_sensors_power_enable, "IIO_ST_SENSORS");
+ 
++static int st_sensors_reinit_hw(struct iio_dev *indio_dev);
++
++static int st_sensors_suspend(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct st_sensor_data *sdata = iio_priv(indio_dev);
++
++	if (!sdata->supplies_enabled)
++		return 0;
++
++	sdata->suspended_enabled = sdata->enabled;
++	if (sdata->enabled)
++		st_sensors_set_enable(indio_dev, false);
++
++	regulator_bulk_disable(ARRAY_SIZE(sdata->supplies), sdata->supplies);
++	sdata->supplies_enabled = false;
++
++	return 0;
++}
++
++static int st_sensors_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct st_sensor_data *sdata = iio_priv(indio_dev);
++	int err;
++
++	if (sdata->supplies_enabled)
++		return 0;
++
++	err = regulator_bulk_enable(ARRAY_SIZE(sdata->supplies),
++				    sdata->supplies);
++	if (err)
++		return err;
++
++	sdata->supplies_enabled = true;
++	usleep_range(5000, 10000);
++
++	err = st_sensors_reinit_hw(indio_dev);
++	if (err)
++		return err;
++
++	if (sdata->suspended_enabled)
++		err = st_sensors_set_enable(indio_dev, true);
++
++	return err;
++}
++
++DEFINE_SIMPLE_DEV_PM_OPS(st_sensors_pm_ops, st_sensors_suspend,
++			 st_sensors_resume);
++EXPORT_SYMBOL_NS(st_sensors_pm_ops, "IIO_ST_SENSORS");
++
+ static int st_sensors_set_drdy_int_pin(struct iio_dev *indio_dev,
+ 					struct st_sensors_platform_data *pdata)
+ {
+@@ -331,28 +404,11 @@
+ }
+ EXPORT_SYMBOL_NS(st_sensors_dev_name_probe, "IIO_ST_SENSORS");
+ 
+-int st_sensors_init_sensor(struct iio_dev *indio_dev,
+-					struct st_sensors_platform_data *pdata)
++static int st_sensors_reinit_hw(struct iio_dev *indio_dev)
+ {
+ 	struct device *parent = indio_dev->dev.parent;
+ 	struct st_sensor_data *sdata = iio_priv(indio_dev);
+-	struct st_sensors_platform_data *of_pdata;
+-	int err = 0;
+-
+-	mutex_init(&sdata->odr_lock);
+-
+-	/* If OF/DT pdata exists, it will take precedence of anything else */
+-	of_pdata = st_sensors_dev_probe(parent, pdata);
+-	if (IS_ERR(of_pdata))
+-		return PTR_ERR(of_pdata);
+-	if (of_pdata)
+-		pdata = of_pdata;
+-
+-	if (pdata) {
+-		err = st_sensors_set_drdy_int_pin(indio_dev, pdata);
+-		if (err < 0)
+-			return err;
+-	}
++	int err;
+ 
+ 	err = st_sensors_set_enable(indio_dev, false);
+ 	if (err < 0)
+@@ -413,9 +469,33 @@
+ 			return err;
+ 	}
+ 
+-	err = st_sensors_set_axis_enable(indio_dev, ST_SENSORS_ENABLE_ALL_AXIS);
++	return st_sensors_set_axis_enable(indio_dev, ST_SENSORS_ENABLE_ALL_AXIS);
++}
+ 
+-	return err;
++int st_sensors_init_sensor(struct iio_dev *indio_dev,
++					struct st_sensors_platform_data *pdata)
++{
++	struct device *parent = indio_dev->dev.parent;
++	struct st_sensor_data *sdata = iio_priv(indio_dev);
++	struct st_sensors_platform_data *of_pdata;
++	int err = 0;
++
++	mutex_init(&sdata->odr_lock);
++
++	/* If OF/DT pdata exists, it will take precedence of anything else */
++	of_pdata = st_sensors_dev_probe(parent, pdata);
++	if (IS_ERR(of_pdata))
++		return PTR_ERR(of_pdata);
++	if (of_pdata)
++		pdata = of_pdata;
++
++	if (pdata) {
++		err = st_sensors_set_drdy_int_pin(indio_dev, pdata);
++		if (err < 0)
++			return err;
++	}
++
++	return st_sensors_reinit_hw(indio_dev);
+ }
+ EXPORT_SYMBOL_NS(st_sensors_init_sensor, "IIO_ST_SENSORS");
+ 
+--- a/drivers/iio/accel/st_accel_i2c.c
++++ b/drivers/iio/accel/st_accel_i2c.c
+@@ -207,6 +207,7 @@
+ 		.name = "st-accel-i2c",
+ 		.of_match_table = st_accel_of_match,
+ 		.acpi_match_table = st_accel_acpi_match,
++		.pm = pm_sleep_ptr(&st_sensors_pm_ops),
+ 	},
+ 	.probe = st_accel_i2c_probe,
+ 	.id_table = st_accel_id_table,
+--- a/drivers/iio/magnetometer/st_magn_i2c.c
++++ b/drivers/iio/magnetometer/st_magn_i2c.c
+@@ -110,6 +110,7 @@
+ 	.driver = {
+ 		.name = "st-magn-i2c",
+ 		.of_match_table = st_magn_of_match,
++		.pm = pm_sleep_ptr(&st_sensors_pm_ops),
+ 	},
+ 	.probe = st_magn_i2c_probe,
+ 	.id_table = st_magn_id_table,

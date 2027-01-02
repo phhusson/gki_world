@@ -180,3 +180,29 @@ sources:
       the AB8500 hardware Coulomb Counter running across ApDeepSleep and
       report sleep duration, charge (nAh), average current (uA), and power
       (mW) on resume.
+  - 0043-mfd-db8500-prcmu-enable-sysclk-ok-wakeup-and-reinit-completion.patch
+      Enables WAKEUP_BIT_SYSCLK_OK in config_wakeups() dbb_events and calls
+      reinit_completion(&mb3_transfer.sysclk_work) before requesting SYSCLK ON
+      in request_sysclk(), preventing 20-second timeouts when re-enabling
+      ab8500_sysclk after unplug or battery ApDeepSleep.
+  - 0044-regulator-iio-power-ab8500-suspend-rail-gating-and-cc-muxoffset.patch
+      Switches AB8500_LDO_INTCORE from 5 mA LP mode (0x44) to normal mode
+      (0x04) so the ULPI PHY does not brown out on re-enable; adds
+      LATE_SYSTEM_SLEEP_PM_OPS to ab8500-gpadc so LDO-TVOUT (2.0 V) powers
+      down before ApDeepSleep; and preserves CC_MUXOFFSET in
+      ab8500_fg_inst_curr_finalize() by mask-clearing only (RESET_ACCU |
+      READ_REQ).
+  - 0045-usb-phy-ab8500-musb-ux500-power-down-phy-and-rails-in-suspend.patch
+      Implements ab8500_usb_set_suspend() to power down the ULPI PHY,
+      LDO-INTCORE, VUSB, and ULPI sleep pinctrl across ApDeepSleep while
+      keeping ab->sysclk armed when USB remains attached (so PRCMU preserves
+      AB8500_SYSCLKREQ1VALID and USB auto-enumerates on resume) and releasing
+      SYSCLK fully when unplugged (USB_IDLE); restores USBSYSCLKREQ1VALID,
+      VUSB, v3.3 USB tuning values, and PHY settling delays on enable/resume;
+      and handles UX500_MUSB_PREPARE in ux500.c to re-assert SOFTCONN.
+  - 0046-iio-st-sensors-power-down-regulators-during-suspend.patch
+      Replaces devm_regulator_bulk_get_enable() with managed enable/disable
+      plus exported st_sensors_pm_ops (using extracted st_sensors_reinit_hw())
+      wired into st-accel-i2c and st-magn-i2c so V-DISPLAY (2.8 V) and
+      VEXTSUPPLY3 (3.4 V) power off automatically during system suspend and
+      LSM303DLHC accel/mag reinitialize cleanly on resume.

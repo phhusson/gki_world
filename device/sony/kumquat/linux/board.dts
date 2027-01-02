@@ -1005,6 +1005,43 @@
 
 		prcmu@80157000 {
 			ab8500 {
+				gpio {
+					pinctrl-names = "default";
+					pinctrl-0 = <&ab8500_unused_sysclkreq_mode>;
+
+					unused-sysclkreq {
+						ab8500_unused_sysclkreq_mode: ab8500_unused_sysclkreq {
+							mux_gpio2 {
+								function = "gpio";
+								groups = "gpio2_a_1";
+							};
+							mux_gpio4 {
+								function = "gpio";
+								groups = "gpio4_a_1";
+							};
+							mux_gpio24 {
+								function = "gpio";
+								groups = "gpio24_a_1";
+							};
+							mux_gpio25 {
+								function = "gpio";
+								groups = "gpio25_a_1";
+							};
+							mux_gpio42 {
+								function = "gpio";
+								groups = "gpio42_a_1";
+							};
+							cfg {
+								pins = "GPIO2_T9", "GPIO4_W2",
+								       "GPIO24_T14", "GPIO25_R16",
+								       "GPIO42_U2";
+								input-enable;
+								bias-pull-down;
+							};
+						};
+					};
+				};
+
 				phy {
 					pinctrl-names = "default", "sleep";
 					pinctrl-0 = <&usb_a_1_default>;
@@ -1015,16 +1052,29 @@
 					line-impedance-micro-ohms = <34000>;
 				};
 
+				regulator-external {
+					ab8500_ext2 {
+						/delete-property/ regulator-boot-on;
+						/delete-property/ regulator-always-on;
+					};
+				};
+
 				regulator {
 					ab8500_ldo_aux1 {
 						regulator-name = "V-DISPLAY";
 						regulator-min-microvolt = <2800000>;
 						regulator-max-microvolt = <2800000>;
+						/delete-property/ regulator-always-on;
 					};
 
 					ab8500_ldo_aux2 {
 						regulator-name = "V-eMMC1";
 						regulator-boot-on;
+					};
+
+					ab8500_ldo_intcore {
+						regulator-min-microvolt = <1250000>;
+						regulator-max-microvolt = <1350000>;
 					};
 				};
 			};

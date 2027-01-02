@@ -1,0 +1,35 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] mfd: db8500-prcmu: enable WAKEUP_BIT_SYSCLK_OK and reinit completion
+
+Include WAKEUP_BIT_SYSCLK_OK in dbb_events programmed by config_wakeups()
+and call reinit_completion(&mb3_transfer.sysclk_work) before requesting
+SYSCLK ON in request_sysclk().
+
+Without WAKEUP_BIT_SYSCLK_OK enabled in dbb_events, disabling ab8500_sysclk
+(for example when unplugging USB or entering ApDeepSleep on battery) and
+later re-enabling it loses the PRCMU SYSCLK_OK wakeup interrupt and stalls
+request_sysclk(true) for the full 20-second timeout.
+
+---
+--- a/drivers/mfd/db8500-prcmu.c
++++ b/drivers/mfd/db8500-prcmu.c
+@@ -741,7 +741,8 @@
+ 	unsigned int i;
+ 
+ 	dbb_events = mb0_transfer.req.dbb_irqs | mb0_transfer.req.dbb_wakeups;
+-	dbb_events |= (WAKEUP_BIT_AC_WAKE_ACK | WAKEUP_BIT_AC_SLEEP_ACK);
++	dbb_events |= (WAKEUP_BIT_AC_WAKE_ACK | WAKEUP_BIT_AC_SLEEP_ACK |
++		       WAKEUP_BIT_SYSCLK_OK);
+ 
+ 	abb_events = mb0_transfer.req.abb_events;
+ 
+@@ -2122,6 +2123,9 @@
+ 		return 0;
+ 	}
+ 
++	if (enable)
++		reinit_completion(&mb3_transfer.sysclk_work);
++
+ 	spin_lock_irqsave(&mb3_transfer.lock, flags);
+ 
+ 	while (readl(PRCM_MBOX_CPU_VAL) & MBOX_BIT(3))

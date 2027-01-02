@@ -900,10 +900,14 @@ All 13 discrete LED channels on Sony Xperia U are exposed under `/sys/class/leds
     `pm.deepsleep=0` for `PRCMU_AP_SLEEP` `status=0xf3` with `VARM` retention).
     Hardware verified with unblanked display + `rtc1` (`PL031`) wakealarm:
     clean `target=0x04 status=0xf6`, `CPU1 is up`, display restored, and eMMC
-    reading at `26.0 MB/s`; hardware AB8500 CC current drops from `-80.2 mA`
-    awake-blank (USB attached, charger inhibited) to `-70.9 mA` (`ApIdle`) and
-    `-57.1 mA` (`ApSleep`/`ApDeepSleep`, residual dominated by USB ULPI PHY
-    while VBUS is connected).
+    reading at `26.0 MB/s`. With `0042..0046` + `board.dts` unused `SysClkReq`
+    pull-downs and rail cleanup (verified via AB8500 hardware Coulomb Counter
+    `/sys/battery/suspend_cc` with modem booted to idle `awake=0x6`),
+    `ApDeepSleep` power drops **`-81%`** from **`226.7 mW` (`-55.78 mA`)**
+    down to **`42.8 mW` (`-10.47 mA` @ `4.09 V`, TCXO/SYSCLK off on battery)**
+    and **`49.8–50.9 mW` (`-13.2..13.4 mA` @ `3.78–3.80 V`)** while plugged
+    into USB with 100% automatic ADB reconnect and live post-suspend
+    `lsm303dlhc` accel/mag recovery.
 21. **`0022-watchdog-db8500-preserve-active-timeout-across-suspend.patch`**:
     Updates `wdd->timeout` in `db8500_wdt_set_timeout()` and restores the
     active watchdog timeout instead of the 600 s module default across

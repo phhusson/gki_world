@@ -1,0 +1,65 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] regulator/iio/power: ab8500: fix LDO_INTCORE mode, GPADC late suspend, and CC_MUXOFFSET
+
+Three AB8500 power-management and fuel-gauge fixes needed for low-power
+ApDeepSleep suspend-to-RAM:
+
+1. drivers/regulator/ab8500.c: Change AB8500_LDO_INTCORE .update_val from
+   0x44 (5 mA low-power mode) to 0x04 (normal mode). Re-enabling the
+   AB8500 ULPI PHY after unplug or suspend while LDO_INTCORE is in 5 mA
+   LP mode browns out the PHY supply.
+2. drivers/iio/adc/ab8500-gpadc.c: Add LATE_SYSTEM_SLEEP_PM_OPS using
+   pm_runtime_force_suspend/pm_runtime_force_resume so vddadc (LDO-TVOUT,
+   2.0 V) is guaranteed powered off before ApDeepSleep even when battery
+   subdrivers sample GPADC during suspend preparation.
+3. drivers/power/supply/ab8500_fg.c: Mask-clear only (RESET_ACCU |
+   READ_REQ) in ab8500_fg_inst_curr_finalize() instead of writing 0x00 to
+   AB8500_GASG_CC_CTRL_REG, preserving CC_MUXOFFSET hardware offset
+   calibration across fuel-gauge disable/suspend cycles.
+
+---
+--- a/drivers/regulator/ab8500.c
++++ b/drivers/regulator/ab8500.c
+@@ -849,7 +849,7 @@
+ 		.update_reg		= 0x80,
+ 		.update_mask		= 0x44,
+ 		.enable_mask		= 0x04,
+-		.update_val		= 0x44,
++		.update_val		= 0x04,
+ 		.update_val_idle	= 0x44,
+ 		.update_val_normal	= 0x04,
+ 		.voltage_bank		= 0x03,
+--- a/drivers/iio/adc/ab8500-gpadc.c
++++ b/drivers/iio/adc/ab8500-gpadc.c
+@@ -1187,9 +1187,12 @@
+ 	regulator_disable(gpadc->vddadc);
+ }
+ 
+-static DEFINE_RUNTIME_DEV_PM_OPS(ab8500_gpadc_pm_ops,
+-				 ab8500_gpadc_runtime_suspend,
+-				 ab8500_gpadc_runtime_resume, NULL);
++static const struct dev_pm_ops ab8500_gpadc_pm_ops = {
++	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++				 pm_runtime_force_resume)
++	RUNTIME_PM_OPS(ab8500_gpadc_runtime_suspend,
++		       ab8500_gpadc_runtime_resume, NULL)
++};
+ 
+ static struct platform_driver ab8500_gpadc_driver = {
+ 	.probe = ab8500_gpadc_probe,
+--- a/drivers/power/supply/ab8500_fg.c
++++ b/drivers/power/supply/ab8500_fg.c
+@@ -693,9 +693,10 @@
+ 	if (di->turn_off_fg) {
+ 		dev_dbg(di->dev, "%s Disable FG\n", __func__);
+ 
+-		/* Clear any pending read requests */
+-		ret = abx500_set_register_interruptible(di->dev,
+-			AB8500_GAS_GAUGE, AB8500_GASG_CC_CTRL_REG, 0);
++		/* Clear any pending read requests without clobbering CC_MUXOFFSET */
++		ret = abx500_mask_and_set_register_interruptible(di->dev,
++			AB8500_GAS_GAUGE, AB8500_GASG_CC_CTRL_REG,
++			(RESET_ACCU | READ_REQ), 0);
+ 		if (ret)
+ 			goto fail;
+ 

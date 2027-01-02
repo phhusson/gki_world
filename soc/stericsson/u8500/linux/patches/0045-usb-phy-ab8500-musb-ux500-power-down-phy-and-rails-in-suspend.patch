@@ -1,0 +1,235 @@
+From: gki_world <gki_world@localhost>
+Subject: [PATCH] usb: phy-ab8500/musb-ux500: power down ULPI PHY and rails in suspend
+
+Implement ab8500_usb_set_suspend() (previously an empty TODO stub) and
+wire UX500_MUSB_PREPARE in musb-ux500 so the AB8500 USB ULPI PHY and its
+supporting rails power down across ApDeepSleep while preserving reliable
+automatic USB enumeration on resume and replug:
+
+- On system suspend with an active USB link (USB_PERIPHERAL/HOST/UART),
+  disable the ULPI PHY, LDO-INTCORE, VUSB, and ULPI sleep pinctrl while
+  keeping ab->sysclk armed (releasing MB3H_SYSCLK while VBUS stays at 5 V
+  causes PRCMU to clear AB8500_SYSCLKREQ1VALID 0x02:0x0D and leaves the
+  ULPI PHY unable to relock on resume). When unplugged (USB_IDLE),
+  ab->sysclk is already released so the 38.4 MHz TCXO shuts down fully.
+- On PHY enable and unplugged resume, restore AB8500_BIT_USBSYSCLKREQ1VALID,
+  VUSB, AB8500 v3.3 USB tuning values, and PHY power-up settling delays.
+- Ignore transient VBUS/link-status IRQs while ab->phy_suspended is set.
+- Handle UX500_MUSB_PREPARE in ux500_musb_otg_notifications() to re-assert
+  musb_start() and MUSB_POWER_SOFTCONN when softconnect is active.
+
+---
+--- a/drivers/usb/phy/phy-ab8500-usb.c
++++ b/drivers/usb/phy/phy-ab8500-usb.c
+@@ -25,6 +25,12 @@
+ 
+ /* Bank AB8500_SYS_CTRL2_BLOCK */
+ #define AB8500_MAIN_WD_CTRL_REG 0x01
++#define AB8500_SYSCLKREQ1VALID_REG 0x0D
++#define AB8500_BIT_USBSYSCLKREQ1VALID (1 << 2)
++
++/* Bank AB8500_REGU_CTRL1 */
++#define AB8500_REGU_VUSB_REG 0x82
++#define AB8500_BIT_VUSB_ENA (1 << 0)
+ 
+ /* Bank AB8500_USB */
+ #define AB8500_USB_LINE_STAT_REG 0x80
+@@ -130,6 +136,8 @@
+ 	unsigned vbus_draw;
+ 	struct work_struct phy_dis_work;
+ 	enum ab8500_usb_mode mode;
++	enum ab8500_usb_mode suspended_mode;
++	bool phy_suspended;
+ 	struct clk *sysclk;
+ 	struct regulator *v_ape;
+ 	struct regulator *v_musb;
+@@ -248,7 +256,9 @@
+ 	}
+ }
+ 
+-static void ab8500_usb_phy_enable(struct ab8500_usb *ab, bool sel_host)
++static void ab8500_usb_set_ab8500_tuning_values(struct ab8500_usb *ab);
++static void ab8500_usb_phy_enable_int(struct ab8500_usb *ab, bool sel_host,
++				      bool gate_sysclk)
+ {
+ 	u8 bit;
+ 
+@@ -263,17 +273,39 @@
+ 	if (IS_ERR(ab->pinctrl))
+ 		dev_err(ab->dev, "could not get/set default pinstate\n");
+ 
+-	if (clk_prepare_enable(ab->sysclk))
+-		dev_err(ab->dev, "can't prepare/enable clock\n");
++	if (gate_sysclk) {
++		if (clk_prepare_enable(ab->sysclk))
++			dev_err(ab->dev, "can't prepare/enable clock\n");
++	}
++
++	abx500_mask_and_set_register_interruptible(ab->dev,
++			AB8500_SYS_CTRL2_BLOCK, AB8500_SYSCLKREQ1VALID_REG,
++			AB8500_BIT_USBSYSCLKREQ1VALID,
++			AB8500_BIT_USBSYSCLKREQ1VALID);
+ 
+ 	ab8500_usb_regulator_enable(ab);
+ 
+ 	abx500_mask_and_set_register_interruptible(ab->dev,
++			AB8500_REGU_CTRL1, AB8500_REGU_VUSB_REG,
++			AB8500_BIT_VUSB_ENA, AB8500_BIT_VUSB_ENA);
++	usleep_range(2000, 3000);
++
++	if (is_ab8500(ab->ab8500) && !is_ab8500_2p0_or_earlier(ab->ab8500))
++		ab8500_usb_set_ab8500_tuning_values(ab);
++
++	abx500_mask_and_set_register_interruptible(ab->dev,
++			AB8500_USB, AB8500_USB_PHY_CTRL_REG,
++			bit, 0);
++	msleep(10);
++
++	abx500_mask_and_set_register_interruptible(ab->dev,
+ 			AB8500_USB, AB8500_USB_PHY_CTRL_REG,
+ 			bit, bit);
++	msleep(20);
+ }
+ 
+-static void ab8500_usb_phy_disable(struct ab8500_usb *ab, bool sel_host)
++static void ab8500_usb_phy_disable_int(struct ab8500_usb *ab, bool sel_host,
++				       bool gate_sysclk)
+ {
+ 	u8 bit;
+ 	bit = sel_host ? AB8500_BIT_PHY_CTRL_HOST_EN :
+@@ -288,7 +320,12 @@
+ 	/* Needed to disable the phy.*/
+ 	ab8500_usb_wd_workaround(ab);
+ 
+-	clk_disable_unprepare(ab->sysclk);
++	abx500_mask_and_set_register_interruptible(ab->dev,
++			AB8500_REGU_CTRL1, AB8500_REGU_VUSB_REG,
++			AB8500_BIT_VUSB_ENA, 0);
++
++	if (gate_sysclk)
++		clk_disable_unprepare(ab->sysclk);
+ 
+ 	ab8500_usb_regulator_disable(ab);
+ 
+@@ -310,10 +347,10 @@
+ 	}
+ }
+ 
+-#define ab8500_usb_host_phy_en(ab)	ab8500_usb_phy_enable(ab, true)
+-#define ab8500_usb_host_phy_dis(ab)	ab8500_usb_phy_disable(ab, true)
+-#define ab8500_usb_peri_phy_en(ab)	ab8500_usb_phy_enable(ab, false)
+-#define ab8500_usb_peri_phy_dis(ab)	ab8500_usb_phy_disable(ab, false)
++#define ab8500_usb_host_phy_en(ab)	ab8500_usb_phy_enable_int(ab, true, true)
++#define ab8500_usb_host_phy_dis(ab)	ab8500_usb_phy_disable_int(ab, true, true)
++#define ab8500_usb_peri_phy_en(ab)	ab8500_usb_phy_enable_int(ab, false, true)
++#define ab8500_usb_peri_phy_dis(ab)	ab8500_usb_phy_disable_int(ab, false, true)
+ 
+ static int ab8505_usb_link_status_update(struct ab8500_usb *ab,
+ 		enum ab8505_usb_link_status lsts)
+@@ -568,6 +605,9 @@
+ 	struct ab8500_usb *ab = (struct ab8500_usb *) data;
+ 	enum usb_phy_events event = USB_EVENT_NONE;
+ 
++	if (ab->phy_suspended)
++		return IRQ_HANDLED;
++
+ 	/* Link status will not be updated till phy is disabled. */
+ 	if (ab->mode == USB_HOST) {
+ 		ab->phy.otg->default_a = false;
+@@ -611,11 +651,16 @@
+ {
+ 	struct ab8500_usb *ab = (struct ab8500_usb *)data;
+ 
++	if (ab->phy_suspended)
++		return IRQ_HANDLED;
++
+ 	abx500_usb_link_status_update(ab);
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++static void ab8500_usb_restart_phy(struct ab8500_usb *ab);
++
+ static void ab8500_usb_phy_disable_work(struct work_struct *work)
+ {
+ 	struct ab8500_usb *ab = container_of(work, struct ab8500_usb,
+@@ -630,7 +675,59 @@
+ 
+ static int ab8500_usb_set_suspend(struct usb_phy *x, int suspend)
+ {
+-	/* TODO */
++	struct ab8500_usb *ab = phy_to_ab(x);
++
++	if (suspend) {
++		if (ab->phy_suspended)
++			return 0;
++		ab->phy_suspended = true;
++		ab->suspended_mode = ab->mode;
++
++		/*
++		 * When a USB link is active across system suspend, power down
++		 * the PHY, LDO-INTCORE, and VUSB but keep PRCMU SYSCLK armed:
++		 * releasing MB3H_SYSCLK while VBUS remains present causes the
++		 * PRCMU to clear AB8500_SYSCLKREQ1VALID (0x02:0x0D) and leaves
++		 * the ULPI PHY unable to relock (0x05:0x89 == 0x00) on resume.
++		 * When unplugged (USB_IDLE), ab->sysclk is already released so
++		 * the 38.4 MHz TCXO shuts down fully during ApDeepSleep.
++		 */
++		if (ab->mode == USB_HOST)
++			ab8500_usb_phy_disable_int(ab, true, false);
++		else if (ab->mode == USB_PERIPHERAL || ab->mode == USB_UART)
++			ab8500_usb_phy_disable_int(ab, false, false);
++		else
++			abx500_mask_and_set_register_interruptible(ab->dev,
++				AB8500_REGU_CTRL1, AB8500_REGU_VUSB_REG,
++				AB8500_BIT_VUSB_ENA, 0);
++	} else {
++		if (!ab->phy_suspended)
++			return 0;
++
++		if (ab->suspended_mode == USB_HOST) {
++			ab8500_usb_phy_enable_int(ab, true, false);
++			ab->phy_suspended = false;
++		} else if (ab->suspended_mode == USB_PERIPHERAL ||
++			   ab->suspended_mode == USB_UART) {
++			ab8500_usb_phy_enable_int(ab, false, false);
++			ab->phy_suspended = false;
++		} else {
++			abx500_mask_and_set_register_interruptible(ab->dev,
++				AB8500_SYS_CTRL2_BLOCK,
++				AB8500_SYSCLKREQ1VALID_REG,
++				AB8500_BIT_USBSYSCLKREQ1VALID,
++				AB8500_BIT_USBSYSCLKREQ1VALID);
++			abx500_mask_and_set_register_interruptible(ab->dev,
++				AB8500_REGU_CTRL1, AB8500_REGU_VUSB_REG,
++				AB8500_BIT_VUSB_ENA, AB8500_BIT_VUSB_ENA);
++			usleep_range(500, 1000);
++			ab->phy_suspended = false;
++			ab8500_usb_wd_workaround(ab);
++			ab8500_usb_restart_phy(ab);
++			abx500_usb_link_status_update(ab);
++		}
++	}
++
+ 	return 0;
+ }
+ 
+--- a/drivers/usb/musb/ux500.c
++++ b/drivers/usb/musb/ux500.c
+@@ -101,6 +101,16 @@
+ 			event, usb_otg_state_string(musb->xceiv->otg->state));
+ 
+ 	switch (event) {
++	case UX500_MUSB_PREPARE:
++		if (musb->softconnect) {
++			u8 power;
++
++			musb_start(musb);
++			power = musb_readb(musb->mregs, MUSB_POWER);
++			musb_writeb(musb->mregs, MUSB_POWER,
++				    power | MUSB_POWER_SOFTCONN);
++		}
++		break;
+ 	case UX500_MUSB_ID:
+ 		dev_dbg(musb->controller, "ID GND\n");
+ 		ux500_musb_set_vbus(musb, 1);
