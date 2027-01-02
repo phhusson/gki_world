@@ -33,6 +33,7 @@ struct st21nfc_nci {
 	struct i2c_client *client;
 	struct nci_dev *ndev;
 	struct gpio_desc *gpiod_reset;
+	struct clk *ref_clk;
 	struct completion reset_done;
 	u8 rx_buf[512];
 	int rx_pos;
@@ -145,6 +146,13 @@ static irqreturn_t st21nfc_nci_irq_thread(int irq, void *data)
 static int st21nfc_nci_open(struct nci_dev *ndev)
 {
 	struct st21nfc_nci *st = nci_get_drvdata(ndev);
+	int rc;
+
+	if (st->ref_clk) {
+		rc = clk_prepare_enable(st->ref_clk);
+		if (rc)
+			return rc;
+	}
 
 	gpiod_set_value(st->gpiod_reset, 0);
 	usleep_range(10000, 15000);
@@ -168,6 +176,8 @@ static int st21nfc_nci_close(struct nci_dev *ndev)
 		disable_irq(st->client->irq);
 		st->irq_enabled = false;
 	}
+	if (st->ref_clk)
+		clk_disable_unprepare(st->ref_clk);
 	return 0;
 }
 
@@ -250,8 +260,10 @@ static int st21nfc_nci_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(st->gpiod_reset),
 				     "failed to get reset GPIO\n");
 
-	if (IS_ERR(devm_clk_get_optional_enabled(dev, NULL)))
-		dev_warn(dev, "failed to enable optional reference clock\n");
+	st->ref_clk = devm_clk_get_optional(dev, NULL);
+	if (IS_ERR(st->ref_clk))
+		return dev_err_probe(dev, PTR_ERR(st->ref_clk),
+				     "failed to get reference clock\n");
 
 	st->ndev = nci_allocate_device(&st21nfc_nci_ops,
 				       ST21NFC_SUPPORTED_PROTOS,
