@@ -4,10 +4,12 @@
  * (16-bit big-endian register addresses).
  */
 
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/iio/iio.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -30,8 +32,17 @@ struct vl53l1_data {
 	struct i2c_client *client;
 	struct gpio_desc *reset_gpio;
 	struct regulator *vdd;
+	struct completion drdy;
 	struct mutex lock;
 };
+
+static irqreturn_t vl53l1_irq_handler(int irq, void *data)
+{
+	struct vl53l1_data *d = data;
+
+	complete(&d->drdy);
+	return IRQ_HANDLED;
+}
 
 static int vl53l1_read_buf(struct i2c_client *client, u16 reg, u8 *buf, size_t len)
 {
@@ -69,7 +80,7 @@ static int vl53l1_write_u8(struct i2c_client *client, u16 reg, u8 val)
 
 /* Standard ST VL53L1X default configuration for registers 0x002d..0x0087. */
 static const u8 vl53l1_default_config[91] = {
-	0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x02, 0x08, /* 0x2d..0x34 */
+	0x00, 0x00, 0x00, 0x11, 0x02, 0x00, 0x02, 0x08, /* 0x2d..0x34 */
 	0x00, 0x08, 0x10, 0x01, 0x01, 0x00, 0x00, 0x00, /* 0x35..0x3c */
 	0x00, 0xff, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, /* 0x3d..0x44 */
 	0x00, 0x20, 0x0b, 0x00, 0x00, 0x02, 0x0a, 0x21, /* 0x45..0x4c */
@@ -127,29 +138,37 @@ static int vl53l1_read_raw(struct iio_dev *indio_dev,
 			   int *val, int *val2, long mask)
 {
 	struct vl53l1_data *d = iio_priv(indio_dev);
-	u8 mm[2] = {0}, hv = 1;
-	int ret, i;
+	u8 mm[2] = {0}, status = 0, hv = 0;
+	int ret;
+	long waited = 0;
 
 	if (mask != IIO_CHAN_INFO_RAW)
 		return -EINVAL;
 
 	mutex_lock(&d->lock);
+	reinit_completion(&d->drdy);
 	ret = vl53l1_power_up(d);
 	if (ret) {
 		mutex_unlock(&d->lock);
 		return ret;
 	}
-	/* Poll GPIO__TIO_HV_STATUS bit 0 (active-low default) for data ready. */
-	for (i = 0; i < 50; i++) {
-		usleep_range(5000, 6000);
-		if (vl53l1_read_buf(d->client, VL53L1_REG_GPIO_TIO_HV_STATUS,
-				    &hv, 1) == 0 && !(hv & 1))
-			break;
+	if (d->client->irq > 0) {
+		enable_irq(d->client->irq);
+		waited = wait_for_completion_timeout(&d->drdy,
+						     msecs_to_jiffies(250));
+		disable_irq(d->client->irq);
+	} else {
+		msleep(100);
 	}
+	vl53l1_read_buf(d->client, VL53L1_REG_GPIO_TIO_HV_STATUS, &hv, 1);
+	vl53l1_read_buf(d->client, VL53L1_REG_RANGE_STATUS, &status, 1);
 	ret = vl53l1_read_buf(d->client, VL53L1_REG_RANGE_MM_HI, mm, 2);
 	vl53l1_write_u8(d->client, VL53L1_REG_INT_CLEAR, 0x01);
 	vl53l1_power_down(d);
 	mutex_unlock(&d->lock);
+	dev_dbg(&d->client->dev,
+		"read: waited=%ld hv=0x%02x status=0x%02x mm=%u\n",
+		waited, hv, status, ((unsigned int)mm[0] << 8) | mm[1]);
 	if (ret)
 		return ret;
 
@@ -191,7 +210,18 @@ static int vl53l1_probe(struct i2c_client *client)
 	d = iio_priv(indio_dev);
 	d->client = client;
 	d->vdd = vdd;
+	init_completion(&d->drdy);
 	mutex_init(&d->lock);
+
+	if (client->irq > 0) {
+		ret = devm_request_irq(&client->dev, client->irq,
+				       vl53l1_irq_handler,
+				       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
+				       "stmvl53l1", d);
+		if (ret)
+			return dev_err_probe(&client->dev, ret,
+					     "failed to request irq\n");
+	}
 
 	d->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(d->reset_gpio))

@@ -1421,6 +1421,13 @@
 		line-name = "synaptics-sub-reset";
 	};
 
+	laser_int_active: laser-int-active-state {
+		pins = "gpio22";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
 	qup_uart6_default: qup-uart6-state {
 		cts-rx-pins {
 			pins = "gpio45", "gpio48";
@@ -1870,6 +1877,8 @@
 		reset-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <22 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&laser_int_active>;
 		vdd-supply = <&vreg_l5b_2p96>;
 	};
 };
