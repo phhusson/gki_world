@@ -171,7 +171,9 @@ CONFIG_ZRAM_DEF_COMP_ZSTD=y
 CONFIG_INPUT_UINPUT=y
 
 # Keep the console quiet enough for pstore and avoid a huge Image.
-CONFIG_CMDLINE="console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused reserve-fimc= exynos_csis.otf=1"
+# vt.global_cursor_default=0 disables the 5 Hz fbcon cursor blink that
+# otherwise wakes DECON out of Auto-PSR and aborts SICD every 200 ms.
+CONFIG_CMDLINE="console=tty0 earlycon keep_bootcon nokaslr clk_ignore_unused reserve-fimc= exynos_csis.otf=1 vt.global_cursor_default=0"
 # CONFIG_DEBUG_INFO is not set
 # CONFIG_DEBUG_INFO_BTF is not set
 # CONFIG_DEBUG_INFO_BTF_MODULES is not set
@@ -185,3 +187,22 @@ CONFIG_DEVFREQ_EVENT_EXYNOS9820_PPC=y
 # PCIe ASPM powersupersave (L1 + CLKPM) for Wi-Fi idle power.
 CONFIG_PCIEASPM_POWER_SUPERSAVE=y
 # CONFIG_PCIEASPM_DEFAULT is not set
+
+# Trim idle timer/RCU/watchdog wakeups for longer CPD/SICD sleep bursts:
+# - TEO cpuidle governor (better tick-stop behavior than menu on NO_HZ_IDLE)
+# - Lazy offloaded RCU callbacks (batches call_rcu up to 10 s instead of 12 ms GP polls)
+# - 100 Hz tick (2.5x fewer active-burst ticks, aligned with 10 ms CPD/SICD residency)
+# - Disable lockup detector hrtimer (eliminates 24 non-deferrable wakeups / 10 s across 8 CPUs)
+CONFIG_CPU_IDLE_GOV_TEO=y
+# CONFIG_CPU_IDLE_GOV_MENU is not set
+CONFIG_RCU_EXPERT=y
+CONFIG_RCU_NOCB_CPU=y
+CONFIG_RCU_NOCB_CPU_DEFAULT_ALL=y
+CONFIG_RCU_LAZY=y
+# CONFIG_RCU_LAZY_DEFAULT_OFF is not set
+CONFIG_HZ_100=y
+# CONFIG_HZ_250 is not set
+# CONFIG_HARDLOCKUP_DETECTOR is not set
+# CONFIG_HARDLOCKUP_DETECTOR_BUDDY is not set
+# CONFIG_SOFTLOCKUP_DETECTOR is not set
+# CONFIG_LOCKUP_DETECTOR is not set
