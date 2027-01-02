@@ -1,0 +1,233 @@
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.h b/drivers/gpu/drm/msm/hdmi/hdmi.h
+index 02cfd46df..e863f3767 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.h
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.h
+@@ -97,6 +98,7 @@ struct hdmi_bridge {
+ 	struct drm_bridge base;
+ 	struct hdmi *hdmi;
+ 	struct work_struct hpd_work;
++	bool hdr_infoframe_active;
+ };
+ #define to_hdmi_bridge(x) container_of(x, struct hdmi_bridge, base)
+ 
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+index 75dea34c4..ff8ac2e19 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -9,10 +9,56 @@
+ #include <drm/drm_edid.h>
+ #include <drm/display/drm_hdmi_helper.h>
+ #include <drm/display/drm_hdmi_state_helper.h>
++#include <drm/display/drm_scdc_helper.h>
++
++#define HDMI_CTRL_SCRAMBLER_EN BIT(28)
++#define HDMI_SCDC_THRESHOLD_HZ 340000000UL
++#define REG_HDMI_CTRL_SW_RESET 0x00000378
+ 
+ #include "msm_kms.h"
+ #include "hdmi.h"
+ 
++static void msm_hdmi_configure_scdc(struct hdmi *hdmi,
++				    struct drm_connector *connector)
++{
++	u32 hdmi_ctrl;
++	bool high_tmds, scramble;
++
++	if (!hdmi->i2c || !connector->display_info.hdmi.scdc.supported) {
++		hdmi_write(hdmi, REG_HDMI_CTRL,
++			   hdmi_read(hdmi, REG_HDMI_CTRL) & ~HDMI_CTRL_SCRAMBLER_EN);
++		return;
++	}
++
++	high_tmds = hdmi->pixclock > HDMI_SCDC_THRESHOLD_HZ;
++	/*
++	 * Keep TMDS scrambling disabled for now: setting HDMI_CTRL BIT(28) on
++	 * MSM8998 HDMI TX 0x40000003 does not scramble output on the wire,
++	 * causing sinks to drop channel lock when SCDC[0x20] BIT(0) is set.
++	 * Unscrambled 1:40 clock ratio (SCDC[0x20]=0x02) locks cleanly at 594 MHz.
++	 */
++	scramble = false;
++
++	hdmi_ctrl = hdmi_read(hdmi, REG_HDMI_CTRL);
++	if (!(hdmi_ctrl & HDMI_CTRL_ENABLE))
++		hdmi_write(hdmi, REG_HDMI_CTRL, hdmi_ctrl | HDMI_CTRL_ENABLE);
++
++	drm_scdc_set_high_tmds_clock_ratio(connector, high_tmds);
++	if (scramble)
++		hdmi_write(hdmi, REG_HDMI_CTRL,
++			   hdmi_read(hdmi, REG_HDMI_CTRL) | HDMI_CTRL_SCRAMBLER_EN);
++	else
++		hdmi_write(hdmi, REG_HDMI_CTRL,
++			   hdmi_read(hdmi, REG_HDMI_CTRL) & ~HDMI_CTRL_SCRAMBLER_EN);
++	drm_scdc_set_scrambling(connector, scramble);
++
++	msleep(20);
++
++	dev_info(&hdmi->pdev->dev,
++		 "HDMI SCDC (pre-PHY): tmds=%lu high_ratio=%d scramble=%d\n",
++		 hdmi->pixclock, high_tmds, scramble);
++}
++
+ static int msm_hdmi_power_on(struct drm_bridge *bridge)
+ {
+ 	struct drm_device *dev = bridge->dev;
+@@ -59,6 +100,7 @@ static void power_off(struct drm_bridge *bridge)
+ 
+ #define AVI_IFRAME_LINE_NUMBER 1
+ #define SPD_IFRAME_LINE_NUMBER 1
++#define DRM_IFRAME_LINE_NUMBER 1
+ #define VENSPEC_IFRAME_LINE_NUMBER 3
+ 
+ static int msm_hdmi_config_avi_infoframe(struct hdmi *hdmi,
+@@ -166,19 +208,16 @@ static int msm_hdmi_config_spd_infoframe(struct hdmi *hdmi,
+ 	return 0;
+ }
+ 
+-static int msm_hdmi_config_hdmi_infoframe(struct hdmi *hdmi,
+-					  const u8 *buffer, size_t len)
++static int msm_hdmi_config_generic0_infoframe(struct hdmi *hdmi,
++					      const u8 *buffer, size_t len,
++					      u32 line)
+ {
+ 	u32 buf[7] = {};
+ 	u32 val;
+ 	int i;
+ 
+-	if (len < HDMI_INFOFRAME_HEADER_SIZE + HDMI_VENDOR_INFOFRAME_SIZE ||
+-	    len - 3 > sizeof(buf)) {
+-		DRM_DEV_ERROR(&hdmi->pdev->dev,
+-			"failed to configure HDMI infoframe\n");
++	if (len < HDMI_INFOFRAME_HEADER_SIZE || len - 3 > sizeof(buf))
+ 		return -EINVAL;
+-	}
+ 
+ 	/* checksum gets written together with the body of the frame */
+ 	hdmi_write(hdmi, REG_HDMI_GENERIC0_HDR,
+@@ -192,15 +231,42 @@ static int msm_hdmi_config_hdmi_infoframe(struct hdmi *hdmi,
+ 		hdmi_write(hdmi, REG_HDMI_GENERIC0(i), buf[i]);
+ 
+ 	val = hdmi_read(hdmi, REG_HDMI_GEN_PKT_CTRL);
++	val &= ~HDMI_GEN_PKT_CTRL_GENERIC0_LINE__MASK;
+ 	val |= HDMI_GEN_PKT_CTRL_GENERIC0_SEND |
+ 		 HDMI_GEN_PKT_CTRL_GENERIC0_CONT |
+ 		 HDMI_GEN_PKT_CTRL_GENERIC0_UPDATE |
+-		 HDMI_GEN_PKT_CTRL_GENERIC0_LINE(VENSPEC_IFRAME_LINE_NUMBER);
++		 HDMI_GEN_PKT_CTRL_GENERIC0_LINE(line);
+ 	hdmi_write(hdmi, REG_HDMI_GEN_PKT_CTRL, val);
+ 
+ 	return 0;
+ }
+ 
++static int msm_hdmi_config_hdmi_infoframe(struct hdmi *hdmi,
++					  const u8 *buffer, size_t len)
++{
++	if (len < HDMI_INFOFRAME_HEADER_SIZE + HDMI_VENDOR_INFOFRAME_SIZE) {
++		DRM_DEV_ERROR(&hdmi->pdev->dev,
++			"failed to configure HDMI infoframe\n");
++		return -EINVAL;
++	}
++
++	return msm_hdmi_config_generic0_infoframe(hdmi, buffer, len,
++						  VENSPEC_IFRAME_LINE_NUMBER);
++}
++
++static int msm_hdmi_config_drm_infoframe(struct hdmi *hdmi,
++					 const u8 *buffer, size_t len)
++{
++	if (len != HDMI_INFOFRAME_SIZE(DRM)) {
++		DRM_DEV_ERROR(&hdmi->pdev->dev,
++			"failed to configure DRM infoframe\n");
++		return -EINVAL;
++	}
++
++	return msm_hdmi_config_generic0_infoframe(hdmi, buffer, len,
++						  DRM_IFRAME_LINE_NUMBER);
++}
++
+ static int msm_hdmi_bridge_clear_infoframe(struct drm_bridge *bridge,
+ 					   enum hdmi_infoframe_type type)
+ {
+@@ -245,6 +311,20 @@ static int msm_hdmi_bridge_clear_infoframe(struct drm_bridge *bridge,
+ 		break;
+ 
+ 	case HDMI_INFOFRAME_TYPE_VENDOR:
++		/* Keep active HDR DRM InfoFrame on GENERIC0 */
++		if (hdmi_bridge->hdr_infoframe_active)
++			break;
++		val = hdmi_read(hdmi, REG_HDMI_GEN_PKT_CTRL);
++		val &= ~(HDMI_GEN_PKT_CTRL_GENERIC0_SEND |
++			 HDMI_GEN_PKT_CTRL_GENERIC0_CONT |
++			 HDMI_GEN_PKT_CTRL_GENERIC0_UPDATE |
++			 HDMI_GEN_PKT_CTRL_GENERIC0_LINE__MASK);
++		hdmi_write(hdmi, REG_HDMI_GEN_PKT_CTRL, val);
++
++		break;
++
++	case HDMI_INFOFRAME_TYPE_DRM:
++		hdmi_bridge->hdr_infoframe_active = false;
+ 		val = hdmi_read(hdmi, REG_HDMI_GEN_PKT_CTRL);
+ 		val &= ~(HDMI_GEN_PKT_CTRL_GENERIC0_SEND |
+ 			 HDMI_GEN_PKT_CTRL_GENERIC0_CONT |
+@@ -278,7 +358,15 @@ static int msm_hdmi_bridge_write_infoframe(struct drm_bridge *bridge,
+ 	case HDMI_INFOFRAME_TYPE_SPD:
+ 		return msm_hdmi_config_spd_infoframe(hdmi, buffer, len);
+ 	case HDMI_INFOFRAME_TYPE_VENDOR:
++		if (hdmi_bridge->hdr_infoframe_active)
++			return 0;
+ 		return msm_hdmi_config_hdmi_infoframe(hdmi, buffer, len);
++	case HDMI_INFOFRAME_TYPE_DRM:
++		if (!msm_hdmi_config_drm_infoframe(hdmi, buffer, len)) {
++			hdmi_bridge->hdr_infoframe_active = true;
++			return 0;
++		}
++		return -EINVAL;
+ 	default:
+ 		drm_dbg_driver(hdmi_bridge->base.dev, "Unsupported infoframe type %x\n", type);
+ 		return 0;
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index 87a91148a..d355f1289 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -6,6 +6,7 @@
+ 
+ #include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_vblank.h>
++#include <drm/display/drm_hdmi_state_helper.h>
+ 
+ #include "msm_atomic_trace.h"
+ #include "msm_drv.h"
+@@ -248,6 +249,34 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
+ 	drm_atomic_helper_commit_planes(dev, state, 0);
+ 	drm_atomic_helper_commit_modeset_enables(dev, state);
+ 
++	/*
++	 * Update HDMI InfoFrames on non-modeset commits (e.g. dynamic
++	 * HDR_OUTPUT_METADATA changes) when atomic_pre_enable() won't run.
++	 */
++	if (IS_ENABLED(CONFIG_DRM_DISPLAY_HDMI_STATE_HELPER)) {
++		struct drm_connector *connector;
++		struct drm_connector_state *old_conn_state, *new_conn_state;
++		int i;
++
++		for_each_oldnew_connector_in_state(state, connector,
++						   old_conn_state,
++						   new_conn_state, i) {
++			struct drm_crtc_state *new_crtc_state;
++
++			if (!new_conn_state->crtc || !connector->hdmi.funcs)
++				continue;
++			if (old_conn_state->hdr_output_metadata ==
++			    new_conn_state->hdr_output_metadata)
++				continue;
++			new_crtc_state = drm_atomic_get_new_crtc_state(state,
++								       new_conn_state->crtc);
++			if (!new_crtc_state || !new_crtc_state->active ||
++			    drm_atomic_crtc_needs_modeset(new_crtc_state))
++				continue;
++			drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++		}
++	}
++
+ 	if (async) {
+ 		struct msm_pending_timer *timer =
+ 			&kms->pending_timers[drm_crtc_index(async_crtc)];
