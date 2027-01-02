@@ -1,0 +1,58 @@
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.c b/drivers/gpu/drm/msm/hdmi/hdmi.c
+index 000000000..000000000 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.c
+@@ -24,7 +24,7 @@ void msm_hdmi_set_mode(struct hdmi *hdmi, bool power_on)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&hdmi->reg_lock, flags);
+-	ctrl = hdmi_read(hdmi, REG_HDMI_CTRL) & (BIT(28) | BIT(27) | BIT(24));
++	ctrl = hdmi_read(hdmi, REG_HDMI_CTRL);
+ 	if (power_on) {
+ 		ctrl |= HDMI_CTRL_ENABLE;
+ 		if (!hdmi->connector->display_info.is_hdmi) {
+@@ -35,7 +35,7 @@ void msm_hdmi_set_mode(struct hdmi *hdmi, bool power_on)
+ 			ctrl |= HDMI_CTRL_HDMI;
+ 		}
+ 	} else {
+-		ctrl |= HDMI_CTRL_HDMI;
++		ctrl &= ~HDMI_CTRL_HDMI;
+ 	}
+ 
+ 	hdmi_write(hdmi, REG_HDMI_CTRL, ctrl);
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+index f76d60969..000000000 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -32,12 +32,11 @@ static void msm_hdmi_configure_scdc(struct hdmi *hdmi,
+ 
+ 	high_tmds = hdmi->pixclock > HDMI_SCDC_THRESHOLD_HZ;
+ 	/*
+-	 * Keep TMDS scrambling disabled for now: setting HDMI_CTRL BIT(28) on
+-	 * MSM8998 HDMI TX 0x40000003 does not scramble output on the wire,
+-	 * causing sinks to drop channel lock when SCDC[0x20] BIT(0) is set.
+-	 * Unscrambled 1:40 clock ratio (SCDC[0x20]=0x02) locks cleanly at 594 MHz.
++	 * Enable true HDMI 2.0 TMDS scrambling (>340 MHz) per vendor
++	 * linux-4.4.302-fbx _sde_hdmi_bridge_setup_scrambler(): requires
++	 * REG_HDMI_CTRL BIT(31) (DATAPATH_MODE) preserved by msm_hdmi_set_mode().
+ 	 */
+-	scramble = false;
++	scramble = high_tmds && connector->display_info.hdmi.scdc.scrambling.supported;
+ 
+ 	hdmi_ctrl = hdmi_read(hdmi, REG_HDMI_CTRL);
+ 	if (!(hdmi_ctrl & HDMI_CTRL_ENABLE))
+@@ -642,12 +641,12 @@ static void msm_hdmi_bridge_atomic_post_disable(struct drm_bridge *bridge,
+ 		hdmi->power_on = false;
+ 		if (hdmi->connector->display_info.is_hdmi)
+ 			msm_hdmi_audio_update(hdmi);
++		hdmi_write(hdmi, REG_HDMI_CTRL_SW_RESET, 0x1);
++		udelay(10);
++		hdmi_write(hdmi, REG_HDMI_CTRL_SW_RESET, 0x0);
+ 		power_off(bridge);
+ 		msm_hdmi_phy_resource_disable(phy);
+ 	}
+-	hdmi_write(hdmi, REG_HDMI_CTRL_SW_RESET, 0x1);
+-	udelay(10);
+-	hdmi_write(hdmi, REG_HDMI_CTRL_SW_RESET, 0x0);
+ 	mutex_unlock(&hdmi->state_mutex);
+ }
