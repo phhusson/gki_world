@@ -1537,3 +1537,197 @@ index 14f58f16..e4dc2dfe 100644
  }
  
  static int decon_runtime_suspend(struct device *dev)
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index 38ca190..f7c60e7 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -498,11 +498,20 @@ static noinstr int psci_suspend_finisher(unsigned long state)
+ 	return psci_ops.cpu_suspend(power_state, pa_cpu_resume);
+ }
+ 
++u32 exynos_cpupm_get_psci_state(u32 default_state);
++u32 __weak exynos_cpupm_get_psci_state(u32 default_state)
++{
++	return default_state;
++}
++
+ int psci_cpu_suspend_enter(u32 state)
+ {
+ 	int ret;
+ 
+-	if (!psci_power_state_loses_context(state)) {
++	state = exynos_cpupm_get_psci_state(state);
++
++	if (!psci_power_state_loses_context(state) &&
++	    !(state & PSCI_0_2_POWER_STATE_AFFL_MASK)) {
+ 		struct arm_cpuidle_irq_context context;
+ 
+ 		ct_cpuidle_enter();
+diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
+index 293035e..b1a4e1f 100644
+--- a/drivers/soc/samsung/exynos-pmu.c
++++ b/drivers/soc/samsung/exynos-pmu.c
+@@ -10,6 +10,8 @@
+ #include <linux/bitmap.h>
+ #include <linux/cpuhotplug.h>
+ #include <linux/cpu_pm.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/mfd/core.h>
+@@ -380,6 +382,60 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
+ #define CPU_INFORM_C2		1
+ #define CPU_INFORM_CPD		2
+ 
++/*
++ * Exynos9820 PSCI 0.1/0.2 power_state for Cluster Power Down (CPD):
++ * affinity_level=1 (bit 24) | PSCI_POWER_STATE_TYPE_POWER_DOWN (bit 16).
++ */
++#define EXYNOS9820_PSCI_CPD_STATE	((1U << 24) | (1U << 16))
++
++/*
++ * Cluster Power Down (CPD) for Cluster 2 (Mongoose-M4 Cheetah, CPUs 6-7,
++ * CLUSTER2_NONCPU @ 0x15861604). Matches vendor DT cpd_cl1 (siblings 6-7,
++ * target-residency 10000 us); Cluster 0+1 (CPUs 0-5) does not support
++ * standalone CPD on Exynos9820.
++ */
++static bool cpd_enable = true;
++module_param(cpd_enable, bool, 0644);
++
++static unsigned int cpd_residency_us = 10000;
++module_param(cpd_residency_us, uint, 0644);
++
++static unsigned long cpd_cl2_count;
++module_param(cpd_cl2_count, ulong, 0444);
++
++static struct cpumask exynos_c2_cpus;
++static DEFINE_PER_CPU(ktime_t, exynos_c2_next_event);
++static DEFINE_PER_CPU(u32, exynos_cpd_psci_override);
++static bool exynos_cpd_cl2_active;
++
++u32 exynos_cpupm_get_psci_state(u32 default_state);
++u32 exynos_cpupm_get_psci_state(u32 default_state)
++{
++	u32 override = __this_cpu_read(exynos_cpd_psci_override);
++
++	return override ? override : default_state;
++}
++
++static bool exynos9820_cl2_can_cpd(ktime_t now)
++{
++	s64 min_ns = (s64)READ_ONCE(cpd_residency_us) * NSEC_PER_USEC;
++	unsigned int c;
++
++	for (c = 6; c <= 7; c++) {
++		if (!cpu_online(c))
++			continue;
++		if (test_bit(c, pmu_context->in_cpuhp))
++			return false;
++		if (!cpumask_test_cpu(c, &exynos_c2_cpus))
++			return false;
++		if (ktime_to_ns(ktime_sub(per_cpu(exynos_c2_next_event, c),
++					  now)) < min_ns)
++			return false;
++	}
++
++	return true;
++}
++
+ /*
+  * __gs101_cpu_pmu_ prefix functions are common code shared by CPU PM notifiers
+  * (CPUIdle) and CPU hotplug callbacks. Functions should be called with IRQs
+@@ -433,6 +489,16 @@ static int gs101_cpu_pmu_online(void)
+ 	}
+ 
+ 	cpu = smp_processor_id();
++	if (pmu_context->pmu_data == &exynos9820_pmu_data && (cpu == 6 || cpu == 7)) {
++		__this_cpu_write(exynos_cpd_psci_override, 0);
++		cpumask_clear_cpu(cpu, &exynos_c2_cpus);
++		if (exynos_cpd_cl2_active) {
++			exynos_cpd_cl2_active = false;
++			if (pmu_context->sysreg_cpucl2)
++				writel_relaxed(0xffffffff,
++					       pmu_context->sysreg_cpucl2 + 0x0104);
++		}
++	}
+ 	__gs101_cpu_pmu_online(cpu);
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
+ 
+@@ -494,8 +560,25 @@ static int __gs101_cpu_pmu_offline(unsigned int cpu)
+ /* Called from CPU PM notifier (CPUIdle code path) with IRQs disabled */
+ static int gs101_cpu_pmu_offline(void)
+ {
++	ktime_t now = 0, next_ev = 0;
++	bool try_cpd;
+ 	int cpu;
+ 
++	try_cpd = (pmu_context->pmu_data == &exynos9820_pmu_data) &&
++		  READ_ONCE(cpd_enable) &&
++		  !pmu_context->sys_insuspend &&
++		  !pmu_context->sys_inreboot;
++	if (try_cpd) {
++		unsigned int cur = smp_processor_id();
++
++		if (cur == 6 || cur == 7) {
++			now = ktime_get();
++			next_ev = (ktime_t)hrtimer_next_event_without(NULL);
++		} else {
++			try_cpd = false;
++		}
++	}
++
+ 	raw_spin_lock(&pmu_context->cpupm_lock);
+ 	cpu = smp_processor_id();
+ 
+@@ -511,6 +594,22 @@ static int gs101_cpu_pmu_offline(void)
+ 	}
+ 
+ 	__gs101_cpu_pmu_offline(cpu);
++
++	if (pmu_context->pmu_data == &exynos9820_pmu_data && (cpu == 6 || cpu == 7)) {
++		__this_cpu_write(exynos_cpd_psci_override, 0);
++		if (try_cpd) {
++			per_cpu(exynos_c2_next_event, cpu) = next_ev;
++			cpumask_set_cpu(cpu, &exynos_c2_cpus);
++
++			if (!exynos_cpd_cl2_active && exynos9820_cl2_can_cpd(now)) {
++				pmu_raw_writel(CPU_INFORM_CPD, GS101_CPU_INFORM(cpu));
++				exynos_cpd_cl2_active = true;
++				cpd_cl2_count++;
++				__this_cpu_write(exynos_cpd_psci_override,
++						 EXYNOS9820_PSCI_CPD_STATE);
++			}
++		}
++	}
+ 	raw_spin_unlock(&pmu_context->cpupm_lock);
+ 
+ 	return NOTIFY_OK;
+@@ -551,6 +650,7 @@ static int exynos9820_cpuhp_pmu_offline_mark(unsigned int cpu)
+ 
+ 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
+ 	set_bit(cpu, pmu_context->in_cpuhp);
++	cpumask_clear_cpu(cpu, &exynos_c2_cpus);
+ 	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
+ 
+ 	return 0;
+@@ -560,6 +660,7 @@ static struct cpumask exynos_cpuhp_last_mask;
+ static bool cpuhp_cluster2_off = true;
+ module_param(cpuhp_cluster2_off, bool, 0644);
+ 
++bool exynos_cpuhp_last_cpu(unsigned int cpu);
+ bool exynos_cpuhp_last_cpu(unsigned int cpu)
+ {
+ 	return cpumask_test_cpu(cpu, &exynos_cpuhp_last_mask);
+@@ -581,8 +682,10 @@ static int exynos9820_cpuhp_pmu_starting(unsigned int cpu)
+ 
+ 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
+ 	if ((cpu == 6 || cpu == 7) &&
+-	    (cpumask_test_cpu(6, &exynos_cpuhp_last_mask) ||
++	    (exynos_cpd_cl2_active ||
++	     cpumask_test_cpu(6, &exynos_cpuhp_last_mask) ||
+ 	     cpumask_test_cpu(7, &exynos_cpuhp_last_mask))) {
++		exynos_cpd_cl2_active = false;
+ 		cpumask_clear_cpu(6, &exynos_cpuhp_last_mask);
+ 		cpumask_clear_cpu(7, &exynos_cpuhp_last_mask);
+ 		if (pmu_context->sysreg_cpucl2)
