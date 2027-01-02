@@ -872,3 +872,40 @@ Pass 37 (PCIe NoC clk bits, RSC_DRV_PCIE solver toggle, and PCIe BCR reset):
       state only — the hardware GDSCs may be held ON by an external voter
       (non-HLOS vote bank in GCC, e.g. TZ/UEFI/AOP) regardless of SW_COLLAPSE
       and BCR.
+
+Pass 38 (MAJOR BUG FOUND: 0x00152220 active-low PCIe GDSC vote register):
+  Extracted GDSC descriptor structs from qcpep8380.sys referencing 0x00152220
+  (GCC offset 0x52220, active-low SW_COLLAPSE: 0=vote ON, 1=collapse):
+    BIT( 1) 0x0002 -> 0x001a0004 (pcie_0_tunnel)
+    BIT( 2) 0x0004 -> 0x0012c004 (pcie_1_tunnel)
+    BIT( 3) 0x0008 -> 0x00113004 (pcie_2_tunnel)
+    BIT( 4) 0x0010 -> 0x00158004 (pcie_3)
+    BIT( 5) 0x0020 -> 0x0013e000 (pcie_3_phy)
+    BIT( 6) 0x0040 -> 0x0016b004 (pcie_4)
+    BIT( 7) 0x0080 -> 0x0016c000 (pcie_4_phy)
+    BIT( 8) 0x0100 -> 0x0012f004 (pcie_5)
+    BIT( 9) 0x0200 -> 0x00130000 (pcie_5_phy)
+    BIT(10) 0x0400 -> 0x0018d004 (pcie_6b)
+    BIT(11) 0x0800 -> 0x00131004 (pcie_6a)
+    BIT(12) 0x1000 -> 0x0018e000 (pcie_6_phy)
+  1. Live verification on nopcie-nousbmp-nobt:
+     - 0x00152220 read 0x0000073f (bits 6, 7, 11, 12 all 0 = voted ON!).
+     - Writing 0x00152220 = 0x00001fff IMMEDIATELY collapsed all 4 PCIe GDSCs
+       in hardware:
+         * 0x0016b004 (pcie_4):     0xf822f801 -> 0x0022f801
+         * 0x0016c000 (pcie_4_phy): 0xf8222801 -> 0x00222801
+         * 0x00131004 (pcie_6a):    0xf822f801 -> 0x0022f801
+         * 0x0018e000 (pcie_6_phy): 0xf8222801 -> 0x00222801
+     - Note: mainline drivers/clk/qcom/gcc-x1e80100.c omits collapse_reg /
+       collapse_mask for these 12 VOTABLE PCIe GDSCs, so Linux alone could
+       never collapse the bootloader's PCIe 4 & 6a votes!
+  2. 15s clean idle (0x00152220=0x1fff, display unbound, ps883x unbound,
+     usb30_mp collapsed, usb30_sec suspended, RSC_DRV_PCIE init, prevent_*=0,
+     ddr fixed/capped=200):
+     - DDR held at 200 MHz 100.0% (6097.8M ticks; 547/2092 MHz = 0).
+     - CXPC +32 (byte 21, 0x0c320021) STILL 0x00000100; cxsd=0, aosd=0, ddr=0.
+  Takeaway:
+    - Real mainline bug found and verified live (0x00152220 collapses all 4
+      bootloader-left-on PCIe GDSCs immediately).
+    - Yet AOP CXPC index 21 (0x0c320021) is STILL 0x01 even with all 4 PCIe
+      GDSCs truly collapsed in hardware!
