@@ -1,0 +1,730 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 67a2c796a..6f0dcdcfa 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -222,6 +222,30 @@ static u32 dither_matrix[DITHER_MATRIX_SZ] = {
+ 	15, 7, 13, 5, 3, 11, 1, 9, 12, 4, 14, 6, 0, 8, 2, 10
+ };
+ 
++int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	unsigned int i;
++
++	if (!drm_enc || !vtotal)
++		return -EINVAL;
++
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
++
++		if (phys && phys->hw_intf && phys->hw_intf->ops.set_vtotal) {
++			u32 htotal = phys->cached_mode.htotal;
++
++			if (htotal)
++				phys->hw_intf->ops.set_vtotal(phys->hw_intf,
++							      vtotal, htotal);
++		}
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dpu_encoder_set_vtotal);
++
+ /**
+  * dpu_encoder_get_drm_fmt - return DRM fourcc format
+  * @phys_enc: Pointer to physical encoder structure
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
+index 7e620f590..647010e88 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
+@@ -585,6 +585,12 @@ static void dpu_hw_intf_program_intf_cmd_cfg(struct dpu_hw_intf *intf,
+ 	DPU_REG_WRITE(&intf->hw, INTF_CONFIG2, intf_cfg2);
+ }
+ 
++static void dpu_hw_intf_set_vtotal(struct dpu_hw_intf *intf,
++				   u32 vtotal, u32 htotal)
++{
++	DPU_REG_WRITE(&intf->hw, INTF_VSYNC_PERIOD_F0, vtotal * htotal);
++}
++
+ /**
+  * dpu_hw_intf_init() - Initializes the INTF driver for the passed
+  * interface catalog entry.
+@@ -624,6 +630,7 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
+ 	c->ops.setup_prg_fetch  = dpu_hw_intf_setup_prg_fetch;
+ 	c->ops.get_status = dpu_hw_intf_get_status;
+ 	c->ops.enable_timing = dpu_hw_intf_enable_timing_engine;
++	c->ops.set_vtotal = dpu_hw_intf_set_vtotal;
+ 	c->ops.get_line_count = dpu_hw_intf_get_line_count;
+ 	c->ops.setup_misr = dpu_hw_intf_setup_misr;
+ 	c->ops.collect_misr = dpu_hw_intf_collect_misr;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
+index e84ab849d..9e1b23283 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
+@@ -90,6 +90,9 @@ struct dpu_hw_intf_ops {
+ 	void (*enable_timing)(struct dpu_hw_intf *intf,
+ 			u8 enable);
+ 
++	void (*set_vtotal)(struct dpu_hw_intf *intf,
++			u32 vtotal, u32 htotal);
++
+ 	void (*get_status)(struct dpu_hw_intf *intf,
+ 			struct dpu_hw_intf_status *status);
+ 
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.c b/drivers/gpu/drm/msm/hdmi/hdmi.c
+index d5ef5089c..d6a641daa 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.c
+@@ -159,6 +160,162 @@ static int msm_hdmi_init(struct hdmi *hdmi)
+  * should be handled in msm_hdmi_init() so that failure happens from
+  * hdmi sub-device's probe.
+  */
++static ssize_t vrr_en_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct hdmi *hdmi = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", hdmi->vrr_en ? 1 : 0);
++}
++
++static ssize_t vrr_en_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct hdmi *hdmi = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	hdmi->vrr_en = val;
++	msm_hdmi_vtem_update(hdmi);
++	return count;
++}
++static DEVICE_ATTR_RW(vrr_en);
++
++static ssize_t qms_next_tfr_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct hdmi *hdmi = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", hdmi->qms_next_tfr);
++}
++
++static ssize_t qms_next_tfr_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct hdmi *hdmi = dev_get_drvdata(dev);
++	u8 val;
++	int ret;
++
++	ret = kstrtou8(buf, 0, &val);
++	if (ret || val > 10)
++		return -EINVAL;
++
++	hdmi->qms_next_tfr = val;
++	msm_hdmi_vtem_update(hdmi);
++	return count;
++}
++static DEVICE_ATTR_RW(qms_next_tfr);
++
++static ssize_t vrr_vtotal_extra_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct hdmi *hdmi = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", hdmi->vrr_vtotal_extra);
++}
++
++static ssize_t vrr_vtotal_extra_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct hdmi *hdmi = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &val);
++	if (ret || val > 4000)
++		return -EINVAL;
++
++	hdmi->vrr_vtotal_extra = val;
++	msm_hdmi_vtem_update(hdmi);
++	return count;
++}
++static DEVICE_ATTR_RW(vrr_vtotal_extra);
++
++static struct drm_connector_helper_funcs msm_hdmi_conn_helper_funcs;
++static int (*orig_hdmi_get_modes)(struct drm_connector *connector);
++
++static int msm_hdmi_add_seamless_mode(struct drm_connector *connector,
++				      const struct drm_display_mode *base,
++				      unsigned int target_hz)
++{
++	struct drm_display_mode *m, *it;
++	u32 vtotal;
++
++	if (!base->clock || !base->htotal || !target_hz)
++		return 0;
++	vtotal = DIV_ROUND_CLOSEST((u64)base->clock * 1000,
++				   (u64)base->htotal * target_hz);
++	if (vtotal <= base->vtotal)
++		return 0;
++
++	/* Avoid duplicating an existing mode with the same dims/vtotal. */
++	list_for_each_entry(it, &connector->probed_modes, head) {
++		if (it->hdisplay == base->hdisplay &&
++		    it->vdisplay == base->vdisplay &&
++		    it->clock == base->clock &&
++		    it->htotal == base->htotal &&
++		    it->vtotal == vtotal)
++			return 0;
++	}
++
++	m = drm_mode_duplicate(connector->dev, base);
++	if (!m)
++		return 0;
++	m->vtotal = vtotal;
++	m->type &= ~DRM_MODE_TYPE_PREFERRED;
++	m->type |= DRM_MODE_TYPE_DRIVER;
++	drm_mode_set_name(m);
++	drm_mode_probed_add(connector, m);
++	return 1;
++}
++
++static int msm_hdmi_get_modes_seamless(struct drm_connector *connector)
++{
++	struct drm_display_mode *base = NULL, *m;
++	int ret = orig_hdmi_get_modes(connector);
++	int added = 0;
++	u16 min_vfreq = connector->display_info.monitor_range.min_vfreq;
++	bool vrr_ok = min_vfreq && min_vfreq <= 50;
++
++	drm_connector_set_vrr_capable_property(connector, vrr_ok);
++
++	if (ret <= 0 || !vrr_ok)
++		return ret;
++
++	/* Pick the highest-rate mode >= 59 Hz at the largest resolution. */
++	list_for_each_entry(m, &connector->probed_modes, head) {
++		int vref = drm_mode_vrefresh(m);
++
++		if (vref < 59 || vref > 61)
++			continue;
++		if (!base || m->hdisplay > base->hdisplay ||
++		    (m->hdisplay == base->hdisplay &&
++		     m->vdisplay > base->vdisplay))
++			base = m;
++	}
++
++	if (base) {
++		if (min_vfreq <= 50)
++			added += msm_hdmi_add_seamless_mode(connector, base, 50);
++		if (min_vfreq <= 48)
++			added += msm_hdmi_add_seamless_mode(connector, base, 48);
++	}
++
++	drm_info(connector->dev,
++		 "hdmi seamless: min_vfreq=%u base=%ux%u@%d added=%d\n",
++		 min_vfreq, base ? base->hdisplay : 0,
++		 base ? base->vdisplay : 0,
++		 base ? drm_mode_vrefresh(base) : 0, added);
++
++	return ret + added;
++}
++
+ int msm_hdmi_modeset_init(struct hdmi *hdmi,
+ 		struct drm_device *dev, struct drm_encoder *encoder)
+ {
+@@ -189,6 +346,19 @@ int msm_hdmi_modeset_init(struct hdmi *hdmi,
+ 		hdmi->connector = NULL;
+ 		goto fail;
+ 	}
++	hdmi->connector->ycbcr_420_allowed = true;
++
++	drm_connector_attach_vrr_capable_property(hdmi->connector);
++	if (hdmi->connector->helper_private &&
++	    hdmi->connector->helper_private->get_modes) {
++		msm_hdmi_conn_helper_funcs = *hdmi->connector->helper_private;
++		orig_hdmi_get_modes = msm_hdmi_conn_helper_funcs.get_modes;
++		msm_hdmi_conn_helper_funcs.get_modes = msm_hdmi_get_modes_seamless;
++		drm_connector_helper_add(hdmi->connector, &msm_hdmi_conn_helper_funcs);
++	}
++	device_create_file(&hdmi->pdev->dev, &dev_attr_vrr_en);
++	device_create_file(&hdmi->pdev->dev, &dev_attr_qms_next_tfr);
++	device_create_file(&hdmi->pdev->dev, &dev_attr_vrr_vtotal_extra);
+ 
+ 	drm_connector_attach_encoder(hdmi->connector, hdmi->encoder);
+ 
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.h b/drivers/gpu/drm/msm/hdmi/hdmi.h
+index 02cfd46df..e49b6b992 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.h
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.h
+@@ -44,9 +44,13 @@ struct hdmi {
+ 	bool hpd_enabled;
+ 	struct mutex state_mutex; /* protects two booleans */
+ 	unsigned long int pixclock;
++	bool vrr_en;
++	u8 qms_next_tfr;
++	u32 vrr_vtotal_extra;
+ 
+ 	void __iomem *mmio;
+ 	void __iomem *qfprom_mmio;
++	void __iomem *hdcp_mmio;
+ 	phys_addr_t mmio_phy_addr;
+ 
+ 	struct regulator_bulk_data *pwr_regs;
+@@ -97,10 +101,16 @@ struct hdmi_bridge {
+ 	struct drm_bridge base;
+ 	struct hdmi *hdmi;
+ 	struct work_struct hpd_work;
++	bool hdr_infoframe_active;
++	bool vtem_active;
+ };
+ #define to_hdmi_bridge(x) container_of(x, struct hdmi_bridge, base)
+ 
+ void msm_hdmi_set_mode(struct hdmi *hdmi, bool power_on);
++int msm_hdmi_vtem_update(struct hdmi *hdmi);
++void msm_hdmi_apply_seamless_vtotal(struct drm_connector *connector,
++				    const struct drm_display_mode *mode);
++int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal);
+ 
+ static inline void hdmi_write(struct hdmi *hdmi, u32 reg, u32 data)
+ {
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+index 75dea34c4..f76d60969 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -59,6 +100,8 @@ static void power_off(struct drm_bridge *bridge)
+ 
+ #define AVI_IFRAME_LINE_NUMBER 1
+ #define SPD_IFRAME_LINE_NUMBER 1
++#define VTEM_IFRAME_LINE_NUMBER 2
++#define DRM_IFRAME_LINE_NUMBER 1
+ #define VENSPEC_IFRAME_LINE_NUMBER 3
+ 
+ static int msm_hdmi_config_avi_infoframe(struct hdmi *hdmi,
+@@ -133,20 +176,18 @@ static int msm_hdmi_config_audio_infoframe(struct hdmi *hdmi,
+ 	return 0;
+ }
+ 
+-static int msm_hdmi_config_spd_infoframe(struct hdmi *hdmi,
+-					 const u8 *buffer, size_t len)
++static int msm_hdmi_config_generic1_infoframe(struct hdmi *hdmi,
++					      const u8 *buffer, size_t len,
++					      u32 line)
+ {
+ 	u32 buf[7] = {};
+ 	u32 val;
+ 	int i;
+ 
+-	if (len != HDMI_INFOFRAME_SIZE(SPD) || len - 3 > sizeof(buf)) {
+-		DRM_DEV_ERROR(&hdmi->pdev->dev,
+-			"failed to configure SPD infoframe\n");
++	if (len < HDMI_INFOFRAME_HEADER_SIZE || len - 3 > sizeof(buf))
+ 		return -EINVAL;
+-	}
+ 
+-	/* checksum gets written together with the body of the frame */
++	/* checksum / EMP header bytes written together with the body */
+ 	hdmi_write(hdmi, REG_HDMI_GENERIC1_HDR,
+ 		   buffer[0] |
+ 		   buffer[1] << 8 |
+@@ -158,27 +199,170 @@ static int msm_hdmi_config_spd_infoframe(struct hdmi *hdmi,
+ 		hdmi_write(hdmi, REG_HDMI_GENERIC1(i), buf[i]);
+ 
+ 	val = hdmi_read(hdmi, REG_HDMI_GEN_PKT_CTRL);
++	val &= ~HDMI_GEN_PKT_CTRL_GENERIC1_LINE__MASK;
+ 	val |= HDMI_GEN_PKT_CTRL_GENERIC1_SEND |
+ 		 HDMI_GEN_PKT_CTRL_GENERIC1_CONT |
+-		 HDMI_GEN_PKT_CTRL_GENERIC1_LINE(SPD_IFRAME_LINE_NUMBER);
++		 HDMI_GEN_PKT_CTRL_GENERIC1_LINE(line);
+ 	hdmi_write(hdmi, REG_HDMI_GEN_PKT_CTRL, val);
+ 
+ 	return 0;
+ }
+ 
+-static int msm_hdmi_config_hdmi_infoframe(struct hdmi *hdmi,
+-					  const u8 *buffer, size_t len)
++static int msm_hdmi_config_spd_infoframe(struct hdmi *hdmi,
++					 const u8 *buffer, size_t len)
++{
++	if (len != HDMI_INFOFRAME_SIZE(SPD)) {
++		DRM_DEV_ERROR(&hdmi->pdev->dev,
++			"failed to configure SPD infoframe\n");
++		return -EINVAL;
++	}
++
++	return msm_hdmi_config_generic1_infoframe(hdmi, buffer, len,
++						  SPD_IFRAME_LINE_NUMBER);
++}
++
++/*
++ * Emit or clear an HDMI 2.1 Video Timing Extended Metadata (VTEM) EMP
++ * (type 0x7f, single-packet HB1=0xc0) on GENERIC1 so HDR_OUTPUT_METADATA
++ * can stay active concurrently on GENERIC0.
++ */
++int msm_hdmi_vtem_update(struct hdmi *hdmi)
++{
++	struct hdmi_bridge *hdmi_bridge;
++	struct drm_crtc_state *crtc_state = NULL;
++	const struct drm_display_mode *mode = NULL;
++	bool qms_en = hdmi->qms_next_tfr != 0;
++	bool vrr_en = hdmi->vrr_en && !qms_en;
++	u8 pkt[31] = {};
++	u32 base_vfront = 0, base_rate = 60, val;
++
++	if (!hdmi->bridge || !hdmi->connector)
++		return -ENODEV;
++
++	hdmi_bridge = to_hdmi_bridge(hdmi->bridge);
++
++	if (!vrr_en && !qms_en) {
++		if (!hdmi_bridge->vtem_active)
++			return 0;
++		hdmi_bridge->vtem_active = false;
++		if (hdmi->connector->state && hdmi->connector->state->crtc) {
++			crtc_state = hdmi->connector->state->crtc->state;
++			if (crtc_state && crtc_state->active) {
++				u32 htotal = crtc_state->adjusted_mode.htotal;
++				u32 vtotal = crtc_state->adjusted_mode.vtotal;
++
++				if (hdmi->connector->state->hdmi.output_format ==
++				    HDMI_COLORSPACE_YUV420)
++					htotal >>= 1;
++				if (hdmi->encoder && htotal && vtotal) {
++					dpu_encoder_set_vtotal(hdmi->encoder, vtotal);
++					hdmi_write(hdmi, REG_HDMI_TOTAL,
++						   HDMI_TOTAL_H_TOTAL(htotal - 1) |
++						   HDMI_TOTAL_V_TOTAL(vtotal - 1));
++				}
++			}
++		}
++		val = hdmi_read(hdmi, REG_HDMI_GEN_PKT_CTRL);
++		val &= ~(HDMI_GEN_PKT_CTRL_GENERIC1_SEND |
++			 HDMI_GEN_PKT_CTRL_GENERIC1_CONT |
++			 HDMI_GEN_PKT_CTRL_GENERIC1_LINE__MASK);
++		hdmi_write(hdmi, REG_HDMI_GEN_PKT_CTRL, val);
++		return 0;
++	}
++
++	if (hdmi->connector->state && hdmi->connector->state->crtc)
++		crtc_state = hdmi->connector->state->crtc->state;
++	if (crtc_state && crtc_state->active)
++		mode = &crtc_state->adjusted_mode;
++	if (mode) {
++		u32 new_vtotal = mode->vtotal + hdmi->vrr_vtotal_extra;
++		u32 htotal = mode->htotal;
++
++		if (hdmi->connector->state->hdmi.output_format == HDMI_COLORSPACE_YUV420)
++			htotal >>= 1;
++		if (mode->vsync_start > mode->vdisplay)
++			base_vfront = min_t(u32, mode->vsync_start - mode->vdisplay, 255);
++		base_rate = drm_mode_vrefresh(mode);
++
++		/* Stretch vertical front porch only (active/vsync stay fixed). */
++		if (hdmi->encoder && htotal && new_vtotal) {
++			dpu_encoder_set_vtotal(hdmi->encoder, new_vtotal);
++			hdmi_write(hdmi, REG_HDMI_TOTAL,
++				   HDMI_TOTAL_H_TOTAL(htotal - 1) |
++				   HDMI_TOTAL_V_TOTAL(new_vtotal - 1));
++		}
++	}
++
++	/* EMP header: type=0x7f, First|Last=0xc0, SeqIndex=0 */
++	pkt[0] = 0x7f;
++	pkt[1] = 0xc0;
++	pkt[2] = 0x00;
++
++	/* PB0: New=1 | VFR=1 | Sync=1 */
++	pkt[3] = 0x86;
++	/* PB2: Organization ID = 1 (HDMI Forum) */
++	pkt[5] = 0x01;
++	/* PB3..PB4: Data Set Tag = 0x0001 (VTEM) */
++	pkt[6] = 0x00;
++	pkt[7] = 0x01;
++	/* PB5..PB6: Data Set Length = 0x0004 (MD0..MD3) */
++	pkt[8] = 0x00;
++	pkt[9] = 0x04;
++	/* MD0: QMS_EN[2] | VRR_EN[0] */
++	pkt[10] = (qms_en ? BIT(2) : 0) | (vrr_en ? BIT(0) : 0);
++	/* MD1: Base_Vfront */
++	pkt[11] = base_vfront;
++	/* MD2: Next_TFR[7:3] | Base_Refresh_Rate[9:8] */
++	pkt[12] = ((hdmi->qms_next_tfr & 0x1f) << 3) | ((base_rate >> 8) & 0x03);
++	/* MD3: Base_Refresh_Rate[7:0] */
++	pkt[13] = base_rate & 0xff;
++
++	hdmi_bridge->vtem_active = true;
++	return msm_hdmi_config_generic1_infoframe(hdmi, pkt, sizeof(pkt),
++						  VTEM_IFRAME_LINE_NUMBER);
++}
++
++void msm_hdmi_apply_seamless_vtotal(struct drm_connector *connector,
++				    const struct drm_display_mode *mode)
++{
++	struct drm_encoder *encoder = connector->encoder;
++	struct drm_bridge *bridge;
++	struct hdmi_bridge *hdmi_bridge;
++	struct hdmi *hdmi;
++	u32 htotal;
++
++	if (!encoder)
++		return;
++	bridge = drm_bridge_chain_get_first_bridge(encoder);
++	if (!bridge)
++		return;
++
++	hdmi_bridge = to_hdmi_bridge(bridge);
++	hdmi = hdmi_bridge->hdmi;
++	htotal = mode->htotal;
++	if (connector->state &&
++	    connector->state->hdmi.output_format == HDMI_COLORSPACE_YUV420)
++		htotal >>= 1;
++
++	if (htotal && mode->vtotal) {
++		dpu_encoder_set_vtotal(encoder, mode->vtotal);
++		hdmi_write(hdmi, REG_HDMI_TOTAL,
++			   HDMI_TOTAL_H_TOTAL(htotal - 1) |
++			   HDMI_TOTAL_V_TOTAL(mode->vtotal - 1));
++	}
++}
++EXPORT_SYMBOL_GPL(msm_hdmi_apply_seamless_vtotal);
++
++static int msm_hdmi_config_generic0_infoframe(struct hdmi *hdmi,
++					      const u8 *buffer, size_t len,
++					      u32 line)
+ {
+ 	u32 buf[7] = {};
+ 	u32 val;
+ 	int i;
+ 
+-	if (len < HDMI_INFOFRAME_HEADER_SIZE + HDMI_VENDOR_INFOFRAME_SIZE ||
+-	    len - 3 > sizeof(buf)) {
+-		DRM_DEV_ERROR(&hdmi->pdev->dev,
+-			"failed to configure HDMI infoframe\n");
++	if (len < HDMI_INFOFRAME_HEADER_SIZE || len - 3 > sizeof(buf))
+ 		return -EINVAL;
+-	}
+ 
+ 	/* checksum gets written together with the body of the frame */
+ 	hdmi_write(hdmi, REG_HDMI_GENERIC0_HDR,
+@@ -236,6 +447,9 @@ static int msm_hdmi_bridge_clear_infoframe(struct drm_bridge *bridge,
+ 		break;
+ 
+ 	case HDMI_INFOFRAME_TYPE_SPD:
++		/* Keep active VRR/QMS VTEM packet on GENERIC1 */
++		if (hdmi_bridge->vtem_active)
++			break;
+ 		val = hdmi_read(hdmi, REG_HDMI_GEN_PKT_CTRL);
+ 		val &= ~(HDMI_GEN_PKT_CTRL_GENERIC1_SEND |
+ 			 HDMI_GEN_PKT_CTRL_GENERIC1_CONT |
+@@ -276,9 +504,19 @@ static int msm_hdmi_bridge_write_infoframe(struct drm_bridge *bridge,
+ 	case HDMI_INFOFRAME_TYPE_AUDIO:
+ 		return msm_hdmi_config_audio_infoframe(hdmi, buffer, len);
+ 	case HDMI_INFOFRAME_TYPE_SPD:
++		if (hdmi_bridge->vtem_active)
++			return 0;
+ 		return msm_hdmi_config_spd_infoframe(hdmi, buffer, len);
+ 	case HDMI_INFOFRAME_TYPE_VENDOR:
++		if (hdmi_bridge->hdr_infoframe_active)
++			return 0;
+ 		return msm_hdmi_config_hdmi_infoframe(hdmi, buffer, len);
++	case HDMI_INFOFRAME_TYPE_DRM:
++		if (!msm_hdmi_config_drm_infoframe(hdmi, buffer, len)) {
++			hdmi_bridge->hdr_infoframe_active = true;
++			return 0;
++		}
++		return -EINVAL;
+ 	default:
+ 		drm_dbg_driver(hdmi_bridge->base.dev, "Unsupported infoframe type %x\n", type);
+ 		return 0;
+@@ -298,38 +559,56 @@ static void msm_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 	struct drm_connector *connector;
+ 	struct drm_connector_state *conn_state;
+ 	struct drm_crtc_state *crtc_state;
++	bool is_420;
+ 
+ 	DBG("power up");
+ 
+ 	connector = drm_atomic_get_new_connector_for_encoder(state, encoder);
+ 	conn_state = drm_atomic_get_new_connector_state(state, connector);
+ 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
++	is_420 = conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420;
+ 
+ 	hdmi->pixclock = conn_state->hdmi.tmds_char_rate;
+ 
+-	msm_hdmi_set_timings(hdmi, &crtc_state->adjusted_mode);
+-
+ 	scoped_guard(mutex, &hdmi->state_mutex) {
+ 		if (!hdmi->power_on) {
+-			if (msm_hdmi_phy_resource_enable(phy))
++			if (pm_runtime_resume_and_get(&hdmi->pdev->dev))
+ 				return;
+ 
++			msm_hdmi_set_timings(hdmi, &crtc_state->adjusted_mode, is_420);
++			drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++			msm_hdmi_configure_scdc(hdmi, connector);
++
++			if (msm_hdmi_phy_resource_enable(phy)) {
++				pm_runtime_put(&hdmi->pdev->dev);
++				return;
++			}
++
+ 			if (msm_hdmi_power_on(bridge)) {
+ 				msm_hdmi_phy_resource_disable(phy);
++				pm_runtime_put(&hdmi->pdev->dev);
+ 				return;
+ 			}
+ 			hdmi->power_on = true;
++		} else {
++			msm_hdmi_set_timings(hdmi, &crtc_state->adjusted_mode, is_420);
++			drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++			msm_hdmi_configure_scdc(hdmi, connector);
+ 		}
+ 	}
+ 
++	msm_hdmi_phy_powerup(phy, hdmi->pixclock);
++
++	msm_hdmi_set_mode(hdmi, true);
++
+ 	if (connector->display_info.is_hdmi)
+ 		msm_hdmi_audio_update(hdmi);
+ 
+-	drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++	msm_hdmi_configure_deep_color(hdmi, conn_state->hdmi.output_format,
++				      conn_state->hdmi.output_bpc);
+ 
+-	msm_hdmi_phy_powerup(phy, hdmi->pixclock);
+-
+-	msm_hdmi_set_mode(hdmi, true);
++	if (hdmi->vrr_en || hdmi->qms_next_tfr)
++		msm_hdmi_vtem_update(hdmi);
+ 
+ 	if (hdmi->hdcp_ctrl)
+ 		msm_hdmi_hdcp_on(hdmi->hdcp_ctrl);
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index 87a91148a..30e215a17 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -6,6 +6,25 @@
+ 
+ #include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_vblank.h>
++#include <drm/display/drm_hdmi_state_helper.h>
++
++extern void msm_hdmi_apply_seamless_vtotal(struct drm_connector *connector,
++					   const struct drm_display_mode *mode);
++
++static bool msm_mode_vtotal_only_change(const struct drm_display_mode *a,
++					const struct drm_display_mode *b)
++{
++	return a->clock == b->clock &&
++	       a->hdisplay == b->hdisplay &&
++	       a->hsync_start == b->hsync_start &&
++	       a->hsync_end == b->hsync_end &&
++	       a->htotal == b->htotal &&
++	       a->vdisplay == b->vdisplay &&
++	       a->vsync_start == b->vsync_start &&
++	       a->vsync_end == b->vsync_end &&
++	       a->flags == b->flags &&
++	       a->vtotal != b->vtotal;
++}
+ 
+ #include "msm_atomic_trace.h"
+ #include "msm_drv.h"
+@@ -207,7 +226,28 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
+ 	if (ret)
+ 		return ret;
+ 
+-	return drm_atomic_helper_check(dev, state);
++	ret = drm_atomic_helper_check(dev, state);
++	if (ret)
++		return ret;
++
++	/*
++	 * Downgrade vtotal-only mode switches (e.g. seamless 60<->50<->48 Hz
++	 * front-porch stretching) from a full modeset to a fastset so
++	 * userspace TEST_ONLY without ALLOW_MODESET succeeds.
++	 */
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
++				      new_crtc_state, i) {
++		if (new_crtc_state->mode_changed &&
++		    !new_crtc_state->active_changed &&
++		    !new_crtc_state->connectors_changed &&
++		    old_crtc_state->active && new_crtc_state->active &&
++		    msm_mode_vtotal_only_change(&old_crtc_state->mode,
++						&new_crtc_state->mode)) {
++			new_crtc_state->mode_changed = false;
++		}
++	}
++
++	return 0;
+ }
+ 
+ void msm_atomic_commit_tail(struct drm_atomic_state *state)
+@@ -248,6 +288,61 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
+ 	drm_atomic_helper_commit_planes(dev, state, 0);
+ 	drm_atomic_helper_commit_modeset_enables(dev, state);
+ 
++	/*
++	 * Update HDMI InfoFrames on non-modeset commits (e.g. dynamic
++	 * HDR_OUTPUT_METADATA changes) when atomic_pre_enable() won't run.
++	 */
++	if (IS_ENABLED(CONFIG_DRM_DISPLAY_HDMI_STATE_HELPER)) {
++		struct drm_connector *connector;
++		struct drm_connector_state *old_conn_state, *new_conn_state;
++		int i;
++
++		for_each_oldnew_connector_in_state(state, connector,
++						   old_conn_state,
++						   new_conn_state, i) {
++			struct drm_crtc_state *new_crtc_state;
++
++			if (!new_conn_state->crtc || !connector->hdmi.funcs)
++				continue;
++			if (old_conn_state->hdr_output_metadata ==
++			    new_conn_state->hdr_output_metadata)
++				continue;
++			new_crtc_state = drm_atomic_get_new_crtc_state(state,
++								       new_conn_state->crtc);
++			if (!new_crtc_state || !new_crtc_state->active ||
++			    drm_atomic_crtc_needs_modeset(new_crtc_state))
++				continue;
++			drm_atomic_helper_connector_hdmi_update_infoframes(connector, state);
++		}
++	}
++
++	/* Apply seamless vtotal-only mode switches without a full modeset. */
++	{
++		struct drm_connector *connector;
++		struct drm_connector_state *new_conn_state;
++		int i;
++
++		for_each_new_connector_in_state(state, connector,
++						new_conn_state, i) {
++			struct drm_crtc_state *old_cs, *new_cs;
++
++			if (!new_conn_state->crtc ||
++			    connector->connector_type != DRM_MODE_CONNECTOR_HDMIA)
++				continue;
++			old_cs = drm_atomic_get_old_crtc_state(state,
++							       new_conn_state->crtc);
++			new_cs = drm_atomic_get_new_crtc_state(state,
++							       new_conn_state->crtc);
++			if (!old_cs || !new_cs || !old_cs->active ||
++			    !new_cs->active || drm_atomic_crtc_needs_modeset(new_cs))
++				continue;
++			if (msm_mode_vtotal_only_change(&old_cs->mode,
++							&new_cs->mode))
++				msm_hdmi_apply_seamless_vtotal(connector,
++							       &new_cs->adjusted_mode);
++		}
++	}
++
+ 	if (async) {
+ 		struct msm_pending_timer *timer =
+ 			&kms->pending_timers[drm_crtc_index(async_crtc)];
