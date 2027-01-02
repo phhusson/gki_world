@@ -116,6 +116,14 @@ index 18f2be37..c35c7204 100644
  			power-domains = <&pd_dpu>;
  		};
  
+@@ -1397,6 +1397,7 @@
+ 		pinctrl_aud: pinctrl@18c60000 {
+ 			compatible = "samsung,exynos9820-pinctrl";
+ 			reg = <0x18c60000 0x1000>;
++			samsung,skip-pm-save;
+ 		};
+ 
+ 		cmu_dpu: clock-controller@19000000 {
 diff --git a/drivers/clk/samsung/clk-exynos9820.c b/drivers/clk/samsung/clk-exynos9820.c
 index 44e4bfb3..55cae5f1 100644
 --- a/drivers/clk/samsung/clk-exynos9820.c
@@ -4100,3 +4108,27 @@ index f24008978..4817bb00a 100644
  	},
  };
  
+diff --git a/drivers/pinctrl/samsung/pinctrl-samsung.c b/drivers/pinctrl/samsung/pinctrl-samsung.c
+index c099195fc..554493946 100644
+--- a/drivers/pinctrl/samsung/pinctrl-samsung.c
++++ b/drivers/pinctrl/samsung/pinctrl-samsung.c
+@@ -1341,6 +1341,9 @@ static int __maybe_unused samsung_pinctrl_suspend(struct device *dev)
+ 	struct samsung_pin_bank *bank;
+ 	int i;
+ 
++	if (of_property_read_bool(dev->of_node, "samsung,skip-pm-save"))
++		return 0;
++
+ 	i = clk_enable(drvdata->pclk);
+ 	if (i) {
+ 		dev_err(drvdata->dev,
+@@ -1406,6 +1409,9 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
+ 	int ret;
+ 	int i;
+ 
++	if (of_property_read_bool(dev->of_node, "samsung,skip-pm-save"))
++		return 0;
++
+ 	/*
+ 	 * enable clock before the callback, as we don't want to have to deal
+ 	 * with callback cleanup on clock failures.
