@@ -1,0 +1,23 @@
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+index f76d60969..000000000 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -779,9 +779,18 @@ static void
+ msm_hdmi_hotplug_work(struct work_struct *work)
+ {
+ 	struct hdmi_bridge *hdmi_bridge =
+ 		container_of(work, struct hdmi_bridge, hpd_work);
+ 	struct drm_bridge *bridge = &hdmi_bridge->base;
++	struct hdmi *hdmi = hdmi_bridge->hdmi;
++	enum drm_connector_status status;
+ 
+-	drm_bridge_hpd_notify(bridge, drm_bridge_detect(bridge, hdmi_bridge->hdmi->connector));
++	status = drm_bridge_detect(bridge, hdmi->connector);
++	if (status == connector_status_connected) {
++		scoped_guard(mutex, &hdmi->state_mutex) {
++			if (hdmi->power_on && hdmi->pixclock)
++				msm_hdmi_configure_scdc(hdmi, hdmi->connector);
++		}
++	}
++	drm_bridge_hpd_notify(bridge, status);
+ }
