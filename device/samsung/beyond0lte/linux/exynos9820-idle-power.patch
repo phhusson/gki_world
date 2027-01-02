@@ -3822,3 +3822,281 @@ index 70d9951f..8c8d2508 100644
  	},
  };
  module_platform_driver(abox_driver);
+diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
+index 0a54a7cf2..0d4833668 100644
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -592,6 +592,12 @@ static int bcm_setup(struct hci_uart *hu)
+ 	hu->hdev->set_diag = bcm_set_diag;
+ 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
+ 
++	if (bcm->dev && !bcm->dev->res_enabled) {
++		err = bcm_gpio_set_power(bcm->dev, true);
++		if (err)
++			return err;
++	}
++
+ 	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
+ 	if (err)
+ 		return err;
+@@ -1507,6 +1513,37 @@ static struct platform_driver bcm_driver = {
+ 	},
+ };
+ 
++static int bcm_serdev_shutdown_hdev(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct bcm_device *bdev;
++	int err = 0;
++
++	if (!hu || !hu->serdev)
++		return 0;
++
++	mutex_lock(&bcm_device_lock);
++	bdev = serdev_device_get_drvdata(hu->serdev);
++	if (bdev && bdev->res_enabled) {
++		if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
++			devm_free_irq(bdev->dev, bdev->irq, bdev);
++			bdev->irq_acquired = false;
++			device_init_wakeup(bdev->dev, false);
++			pm_runtime_dont_use_autosuspend(bdev->dev);
++			pm_runtime_disable(bdev->dev);
++		}
++
++		err = bcm_gpio_set_power(bdev, false);
++		if (err)
++			bt_dev_err(hdev, "Failed to power down");
++		else
++			pm_runtime_set_suspended(bdev->dev);
++	}
++	mutex_unlock(&bcm_device_lock);
++
++	return err;
++}
++
+ static int bcm_serdev_probe(struct serdev_device *serdev)
+ {
+ 	struct bcm_device *bcmdev;
+@@ -1558,7 +1595,18 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
+ 			bcmdev->oper_speed = data->max_speed;
+ 	}
+ 
+-	return hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
++	err = hci_uart_register_device(&bcmdev->serdev_hu, &bcm_proto);
++	if (err)
++		return err;
++
++	if (bcmdev->shutdown) {
++		struct hci_dev *hdev = bcmdev->serdev_hu.hdev;
++
++		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++		hdev->shutdown = bcm_serdev_shutdown_hdev;
++	}
++
++	return 0;
+ }
+ 
+ static void bcm_serdev_remove(struct serdev_device *serdev)
+@@ -1595,6 +1643,7 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
+ 	{ .compatible = "brcm,bcm43430a1-bt" },
+ 	{ .compatible = "brcm,bcm43438-bt", .data = &bcm43438_device_data },
+ 	{ .compatible = "brcm,bcm4349-bt", .data = &bcm43438_device_data },
++	{ .compatible = "brcm,bcm4375-bt" },
+ 	{ .compatible = "brcm,bcm43540-bt", .data = &bcm4354_device_data },
+ 	{ .compatible = "brcm,bcm4335a0" },
+ 	{ .compatible = "cypress,cyw4373a0-bt", .data = &cyw4373a0_device_data },
+diff --git a/drivers/iio/adc/exynos_adc.c b/drivers/iio/adc/exynos_adc.c
+index f24008978..4817bb00a 100644
+--- a/drivers/iio/adc/exynos_adc.c
++++ b/drivers/iio/adc/exynos_adc.c
+@@ -21,6 +21,7 @@
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/of_platform.h>
++#include <linux/pm_runtime.h>
+ #include <linux/err.h>
+ 
+ #include <linux/iio/iio.h>
+@@ -70,6 +71,7 @@
+ 
+ /* Bit definitions for ADC_V2 */
+ #define ADC_V2_CON1_SOFT_RESET	(1u << 2)
++#define ADC_V2_CON1_SOFT_NON_RESET	(1u << 1)
+ 
+ #define ADC_V2_CON2_OSEL	(1u << 10)
+ #define ADC_V2_CON2_ESEL	(1u << 9)
+@@ -92,6 +94,7 @@
+ #define ADC_DATY_MASK		0xFFF
+ 
+ #define EXYNOS_ADC_TIMEOUT	(msecs_to_jiffies(100))
++#define EXYNOS_ADC_AUTOSUSPEND_MS	50
+ 
+ #define EXYNOS_ADCV1_PHY_OFFSET	0x0718
+ #define EXYNOS_ADCV2_PHY_OFFSET	0x0720
+@@ -397,6 +400,32 @@ static const struct exynos_adc_data exynos7_adc_data = {
+ 	.start_conv	= exynos_adc_v2_start_conv,
+ };
+ 
++static void exynos_adc_exynos9820_init_hw(struct exynos_adc *info)
++{
++	u32 con2;
++
++	writel(ADC_V2_CON1_SOFT_RESET, ADC_V2_CON1(info->regs));
++	writel(ADC_V2_CON1_SOFT_NON_RESET, ADC_V2_CON1(info->regs));
++
++	con2 = readl(ADC_V2_CON2(info->regs));
++	con2 &= ~ADC_V2_CON2_C_TIME(7);
++	con2 |= ADC_V2_CON2_C_TIME(0);
++	writel(con2, ADC_V2_CON2(info->regs));
++
++	/* Enable interrupts */
++	writel(1, ADC_V2_INT_EN(info->regs));
++}
++
++static const struct exynos_adc_data exynos9820_adc_data = {
++	.num_channels	= MAX_ADC_V1_CHANNELS,
++	.mask		= ADC_DATX_MASK, /* 12 bit ADC resolution */
++
++	.init_hw	= exynos_adc_exynos9820_init_hw,
++	.exit_hw	= exynos_adc_v2_exit_hw,
++	.clear_irq	= exynos_adc_v2_clear_irq,
++	.start_conv	= exynos_adc_v2_start_conv,
++};
++
+ static const struct of_device_id exynos_adc_match[] = {
+ 	{
+ 		.compatible = "samsung,s3c6410-adc",
+@@ -419,6 +448,9 @@ static const struct of_device_id exynos_adc_match[] = {
+ 	}, {
+ 		.compatible = "samsung,exynos7-adc",
+ 		.data = &exynos7_adc_data,
++	}, {
++		.compatible = "samsung,exynos9820-adc",
++		.data = &exynos9820_adc_data,
+ 	},
+ 	{ }
+ };
+@@ -457,6 +489,11 @@ static int exynos_read_raw(struct iio_dev *indio_dev,
+ 	}
+ 
+ 	mutex_lock(&info->lock);
++	ret = pm_runtime_resume_and_get(info->dev);
++	if (ret < 0) {
++		mutex_unlock(&info->lock);
++		return ret;
++	}
+ 	reinit_completion(&info->completion);
+ 
+ 	/* Select the channel to be used and Trigger conversion */
+@@ -476,6 +513,8 @@ static int exynos_read_raw(struct iio_dev *indio_dev,
+ 		ret = IIO_VAL_INT;
+ 	}
+ 
++	pm_runtime_mark_last_busy(info->dev);
++	pm_runtime_put_autosuspend(info->dev);
+ 	mutex_unlock(&info->lock);
+ 
+ 	return ret;
+@@ -648,6 +687,11 @@ static int exynos_adc_probe(struct platform_device *pdev)
+ 		goto err_of_populate;
+ 	}
+ 
++	pm_runtime_set_autosuspend_delay(&pdev->dev, EXYNOS_ADC_AUTOSUSPEND_MS);
++	pm_runtime_use_autosuspend(&pdev->dev);
++	pm_runtime_set_active(&pdev->dev);
++	pm_runtime_enable(&pdev->dev);
++
+ 	return 0;
+ 
+ err_of_populate:
+@@ -671,6 +715,8 @@ static void exynos_adc_remove(struct platform_device *pdev)
+ 	struct iio_dev *indio_dev = platform_get_drvdata(pdev);
+ 	struct exynos_adc *info = iio_priv(indio_dev);
+ 
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
+ 	of_platform_depopulate(&indio_dev->dev);
+ 	iio_device_unregister(indio_dev);
+ 	free_irq(info->irq, info);
+@@ -681,7 +727,7 @@ static void exynos_adc_remove(struct platform_device *pdev)
+ 	regulator_disable(info->vdd);
+ }
+ 
+-static int exynos_adc_suspend(struct device *dev)
++static int exynos_adc_runtime_suspend(struct device *dev)
+ {
+ 	struct iio_dev *indio_dev = dev_get_drvdata(dev);
+ 	struct exynos_adc *info = iio_priv(indio_dev);
+@@ -689,21 +735,16 @@ static int exynos_adc_suspend(struct device *dev)
+ 	if (info->data->exit_hw)
+ 		info->data->exit_hw(info);
+ 	exynos_adc_disable_clk(info);
+-	regulator_disable(info->vdd);
+ 
+ 	return 0;
+ }
+ 
+-static int exynos_adc_resume(struct device *dev)
++static int exynos_adc_runtime_resume(struct device *dev)
+ {
+ 	struct iio_dev *indio_dev = dev_get_drvdata(dev);
+ 	struct exynos_adc *info = iio_priv(indio_dev);
+ 	int ret;
+ 
+-	ret = regulator_enable(info->vdd);
+-	if (ret)
+-		return ret;
+-
+ 	ret = exynos_adc_enable_clk(info);
+ 	if (ret)
+ 		return ret;
+@@ -714,8 +755,38 @@ static int exynos_adc_resume(struct device *dev)
+ 	return 0;
+ }
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(exynos_adc_pm_ops, exynos_adc_suspend,
+-				exynos_adc_resume);
++static int exynos_adc_suspend(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct exynos_adc *info = iio_priv(indio_dev);
++	int ret;
++
++	ret = pm_runtime_force_suspend(dev);
++	if (ret)
++		return ret;
++	regulator_disable(info->vdd);
++
++	return 0;
++}
++
++static int exynos_adc_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct exynos_adc *info = iio_priv(indio_dev);
++	int ret;
++
++	ret = regulator_enable(info->vdd);
++	if (ret)
++		return ret;
++
++	return pm_runtime_force_resume(dev);
++}
++
++static const struct dev_pm_ops exynos_adc_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(exynos_adc_suspend, exynos_adc_resume)
++	RUNTIME_PM_OPS(exynos_adc_runtime_suspend,
++		       exynos_adc_runtime_resume, NULL)
++};
+ 
+ static struct platform_driver exynos_adc_driver = {
+ 	.probe		= exynos_adc_probe,
+@@ -723,7 +794,7 @@ static struct platform_driver exynos_adc_driver = {
+ 	.driver		= {
+ 		.name	= "exynos-adc",
+ 		.of_match_table = exynos_adc_match,
+-		.pm	= pm_sleep_ptr(&exynos_adc_pm_ops),
++		.pm	= pm_ptr(&exynos_adc_pm_ops),
+ 	},
+ };
+ 
