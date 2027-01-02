@@ -21,59 +21,9 @@ zero session errors.
 
 ---
 diff --git a/drivers/media/platform/qcom/venus/vdec.c b/drivers/media/platform/qcom/venus/vdec.c
-index 27cb02442..887d24925 100644
 --- a/drivers/media/platform/qcom/venus/vdec.c
 +++ b/drivers/media/platform/qcom/venus/vdec.c
-@@ -573,10 +573,13 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
- 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
- 		 */
- 
--		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
-+		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
- 			fdata.device_addr = 0;
--		else
--			fdata.device_addr = 0xdeadb000;
-+		} else {
-+			fdata.device_addr = 0xdeadb000 & inst->core->res->dma_mask;
-+			if (IS_V3(inst->core))
-+				fdata.alloc_len = 1;
-+		}
- 
- 		ret = hfi_session_process_buf(inst, &fdata);
- 
-@@ -689,8 +692,31 @@ static int vdec_set_properties(struct venus_inst *inst)
- 	struct vdec_controls *ctr = &inst->controls.dec;
- 	struct hfi_enable en = { .enable = 1 };
- 	u32 ptype, decode_order, conceal;
-+	u32 secure;
- 	int ret;
- 
-+	if (ctr->secure) {
-+		switch (inst->fmt_out->pixfmt) {
-+		case V4L2_PIX_FMT_H264:
-+		case V4L2_PIX_FMT_HEVC:
-+		case V4L2_PIX_FMT_VP9:
-+		case V4L2_PIX_FMT_MPEG2:
-+			break;
-+		default:
-+			return -EINVAL;
-+		}
-+		if (!inst->core->sec_cb[VENUS_SEC_CB_BITSTREAM].dev ||
-+		    !inst->core->sec_cb[VENUS_SEC_CB_PIXEL].dev ||
-+		    !inst->core->sec_cb[VENUS_SEC_CB_NON_PIXEL].dev)
-+			return -ENODEV;
-+	}
-+
-+	secure = ctr->secure;
-+	ptype = HFI_PROPERTY_PARAM_SECURE_SESSION;
-+	ret = hfi_session_set_property(inst, ptype, &secure);
-+	if (ret)
-+		return ret;
-+
- 	if (ctr->post_loop_deb_mode) {
- 		ptype = HFI_PROPERTY_CONFIG_VDEC_POST_LOOP_DEBLOCKER;
- 		ret = hfi_session_set_property(inst, ptype, &en);
-@@ -740,8 +766,9 @@ static int vdec_set_work_route(struct venus_inst *inst)
+@@ -740,8 +740,9 @@ static int vdec_set_work_route(struct venus_inst *inst)
  }
  
  #define is_ubwc_fmt(fmt) (!!((fmt) & HFI_COLOR_FORMAT_UBWC_BASE))
@@ -85,7 +35,7 @@ index 27cb02442..887d24925 100644
  
  
  static int vdec_output_conf(struct venus_inst *inst)
-@@ -785,12 +812,13 @@ static int vdec_output_conf(struct venus_inst *inst)
+@@ -785,12 +786,13 @@ static int vdec_output_conf(struct venus_inst *inst)
  	inst->output2_buf_size =
  			venus_helper_get_framesz_raw(out2_fmt, width, height);
  
@@ -101,30 +51,3 @@ index 27cb02442..887d24925 100644
  		inst->opb_buftype = HFI_BUFFER_OUTPUT;
  		inst->opb_fmt = out_fmt;
  		inst->dpb_buftype = HFI_BUFFER_OUTPUT2;
-@@ -923,6 +951,26 @@ static int vdec_queue_setup(struct vb2_queue *q,
- 	unsigned int in_num, out_num;
- 	int ret = 0;
- 
-+	if (inst->secure) {
-+		u32 type = q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ?
-+			   HFI_BUFFER_INPUT : HFI_BUFFER_OUTPUT;
-+		struct device *dev = venus_helper_get_buf_dev(inst, type);
-+
-+		if (!dev)
-+			return -ENODEV;
-+		alloc_devs[0] = dev;
-+		/*
-+		 * Widevine DecryptCENC's secure output SG path checks the buffer
-+		 * with a 32-bit STag range check, so keep bitstream buffers in
-+		 * ZONE_DMA (<4GB).  They are CP-owned anyway (see arm-smmu-qcom),
-+		 * so userspace must fill them through the TA rather than mmap.
-+		 */
-+		if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-+			q->gfp_flags |= GFP_DMA;
-+			q->dma_attrs |= DMA_ATTR_FORCE_CONTIGUOUS;
-+		}
-+	}
-+
- 	if (*num_planes) {
- 		unsigned int output_buf_size = venus_helper_get_opb_size(inst);
- 
