@@ -55,6 +55,20 @@ if ! grep -q 'st21nfc_nci/' "$KERNEL/drivers/nfc/Makefile"; then
 	echo 'obj-y += st21nfc_nci/' >> "$KERNEL/drivers/nfc/Makefile"
 fi
 
+# Shared in-tree drivers from global/drivers/iio/proximity/{sx933x,stmvl53l1}.
+for drv in sx933x stmvl53l1; do
+	mkdir -p "$KERNEL/drivers/iio/proximity/$drv"
+	cp "$ROOT"/global/drivers/iio/proximity/"$drv"/* \
+	   "$KERNEL/drivers/iio/proximity/$drv/"
+	if ! grep -q "proximity/$drv/Kconfig" "$KERNEL/drivers/iio/proximity/Kconfig"; then
+		sed -i "/^endmenu/i source \"drivers/iio/proximity/$drv/Kconfig\"" \
+			"$KERNEL/drivers/iio/proximity/Kconfig"
+	fi
+	if ! grep -q "$drv/" "$KERNEL/drivers/iio/proximity/Makefile"; then
+		echo "obj-y += $drv/" >> "$KERNEL/drivers/iio/proximity/Makefile"
+	fi
+done
+
 # Install board DTS into kernel tree.
 DTS_DIR=$KERNEL/arch/arm64/boot/dts/qcom
 cp "$DEV/linux/board.dts" "$DTS_DIR/sdm670-motorola-olson.dts"
