@@ -848,3 +848,27 @@ Pass 36 (Hunting AOP CXPC index 21 at 0x0c320021; stuck VOTABLE PCIe GDSCs):
      - Find who holds the second vote on gcc_pcie_4/4_phy/6a/6_phy (e.g.
        TZ/UEFI/PCIE_RSCC/qcom_pcie reset) and check whether clearing it clears
        AOP CXPC index 21 (0x0c320021).
+
+Pass 37 (PCIe NoC clk bits, RSC_DRV_PCIE solver toggle, and PCIe BCR reset):
+  Tested live on nopcie-nousbmp-nobt (boot-linux-idx21-np.itb still running):
+  1. Cleared gcc_cfg_noc_pcie_anoc_north_ahb_clk (bit 22) and
+     gcc_cnoc_pcie_south_sf_axi_clk (bit 12) in 0x00152028 (0x00461400 -> 0x00060400).
+     All 4 PCIe GDSCs stayed 0xf822f801 / 0xf8222801; CXPC +32 stayed 0x00000100.
+  2. Toggled RSC_DRV_PCIE HW solver (0x010f0048: 0x80000000 -> 0 -> 0x80000000).
+     All 4 PCIe GDSCs stayed 0xf8...01.
+  3. Asserted GCC_PCIE_4_BCR (0x0016b000=1) and GCC_PCIE_6A_BCR (0x00131000=1).
+     All 4 PCIe GDSCs stayed 0xf822f801 / 0xf8222801; CXPC +32 stayed 0x00000100.
+  4. Compare GDSCR values side-by-side:
+     - pcie_4 (0x16b004):     0xf822f801 (ON, bit 11=1, SW_COLLAPSE=1)
+     - pcie_4_phy (0x16c000): 0xf8222801 (ON, bit 11=1, SW_COLLAPSE=1)
+     - pcie_6a (0x131004):    0xf822f801 (ON, bit 11=1, SW_COLLAPSE=1)
+     - pcie_6_phy (0x18e000): 0xf8222801 (ON, bit 11=1, SW_COLLAPSE=1)
+     - pcie_5 (0x12f004):     0x0022f001 (OFF, bit 11=0)
+     - pcie_5_phy (0x130000): 0x00222001 (OFF, bit 11=0)
+     - pcie_6b (0x18d004):    0x0022f801 (OFF, bit 11=1)
+  Takeaway:
+    - Note: gdsc.c line 160 skips polling PWR_ON when disabling VOTABLE GDSCs,
+      so earlier pm_genpd_summary "off-0" reports for pcie4/pcie6a were software
+      state only — the hardware GDSCs may be held ON by an external voter
+      (non-HLOS vote bank in GCC, e.g. TZ/UEFI/AOP) regardless of SW_COLLAPSE
+      and BCR.
