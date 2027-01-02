@@ -1,0 +1,39 @@
+diff --git a/drivers/gpu/drm/display/drm_hdmi_state_helper.c b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+index ce71f5c19..b5a449d72 100644
+--- a/drivers/gpu/drm/display/drm_hdmi_state_helper.c
++++ b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+@@ -453,7 +453,9 @@ sink_supports_format_bpc(const struct drm_connector *connector,
+ 			return false;
+ 		}
+ 
+-		if (!drm_mode_is_420(info, mode)) {
++		if (!drm_mode_is_420(info, mode) &&
++		    !((mode->type & DRM_MODE_TYPE_USERDEF) &&
++		      mode->hdisplay >= 3840 && mode->vdisplay >= 2160)) {
+ 			drm_dbg_kms(dev, "Mode cannot be supported in YUV420 format.\n");
+ 			return false;
+ 		}
+@@ -651,6 +653,23 @@ hdmi_compute_config(const struct drm_connector *connector,
+ 				       8, connector->max_bpc);
+ 	int ret;
+ 
++	/* Prefer keeping requested Deep Color (>8 bpc) via YUV422 over dropping to 8 bpc RGB. */
++	if (max_bpc > 8 &&
++	    hdmi_try_format_bpc(connector, conn_state, mode, max_bpc,
++				HDMI_COLORSPACE_RGB)) {
++		conn_state->hdmi.output_bpc = max_bpc;
++		conn_state->hdmi.output_format = HDMI_COLORSPACE_RGB;
++		return 0;
++	}
++
++	if (max_bpc > 8 &&
++	    hdmi_try_format_bpc(connector, conn_state, mode, max_bpc,
++				HDMI_COLORSPACE_YUV422)) {
++		conn_state->hdmi.output_bpc = max_bpc;
++		conn_state->hdmi.output_format = HDMI_COLORSPACE_YUV422;
++		return 0;
++	}
++
+ 	ret = hdmi_compute_format_bpc(connector, conn_state, mode, max_bpc,
+ 				      HDMI_COLORSPACE_RGB);
+ 	if (ret) {

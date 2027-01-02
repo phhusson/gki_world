@@ -1,0 +1,28 @@
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c b/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c
+index a86ff3706..e273a0a8e 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_phy_8998.c
+@@ -613,6 +613,23 @@ static int hdmi_8998_pll_prepare(struct clk_hw *hw)
+ 	struct hdmi_phy *phy = pll_get_phy(pll);
+ 	int i, ret = 0;
+ 
++	/*
++	 * hdmi_8998_pll_unprepare() powers down PHY_PD_CTL, but CCF skips
++	 * .set_rate() on a modeset with the same pixclock (e.g. YUV422 10b
++	 * <-> RGB 8b at 4K60 533.25 MHz). Re-program the PHY/PLL if powered down.
++	 */
++	if (!(hdmi_phy_read(phy, REG_HDMI_8998_PHY_PD_CTL) & BIT(0)) &&
++	    pll->rate) {
++		unsigned long parent_rate = HDMI_DEFAULT_REF_CLOCK;
++		struct clk_hw *parent = clk_hw_get_parent(hw);
++
++		if (parent)
++			parent_rate = clk_hw_get_rate(parent);
++		ret = hdmi_8998_pll_set_clk_rate(hw, pll->rate, parent_rate);
++		if (ret)
++			return ret;
++	}
++
+ 	hdmi_phy_write(phy, REG_HDMI_8998_PHY_CFG, 0x1);
+ 	udelay(100);
+ 

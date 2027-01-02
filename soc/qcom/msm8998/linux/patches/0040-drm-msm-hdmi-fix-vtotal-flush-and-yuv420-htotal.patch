@@ -1,0 +1,80 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 6f0dcdcfa..000000000 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -222,7 +222,7 @@ static u32 dither_matrix[DITHER_MATRIX_SZ] = {
+ 	15, 7, 13, 5, 3, 11, 1, 9, 12, 4, 14, 6, 0, 8, 2, 10
+ };
+ 
+-int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal)
++int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal, u32 htotal)
+ {
+ 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	unsigned int i;
+@@ -234,11 +234,20 @@ int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal)
+ 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+ 
+ 		if (phys && phys->hw_intf && phys->hw_intf->ops.set_vtotal) {
+-			u32 htotal = phys->cached_mode.htotal;
++			u32 eff_htotal = htotal ? htotal : phys->cached_mode.htotal;
+ 
+-			if (htotal)
++			if (eff_htotal) {
+ 				phys->hw_intf->ops.set_vtotal(phys->hw_intf,
+-							      vtotal, htotal);
++							      vtotal, eff_htotal);
++				if (phys->hw_ctl &&
++				    phys->hw_ctl->ops.update_pending_flush_intf &&
++				    phys->hw_ctl->ops.trigger_flush) {
++					phys->hw_ctl->ops.update_pending_flush_intf(
++						phys->hw_ctl,
++						phys->hw_intf->idx);
++					phys->hw_ctl->ops.trigger_flush(phys->hw_ctl);
++				}
++			}
+ 		}
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.h b/drivers/gpu/drm/msm/hdmi/hdmi.h
+index 000000000..000000000 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.h
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.h
+@@ -110,7 +110,7 @@ int msm_hdmi_vtem_update(struct hdmi *hdmi);
+ void msm_hdmi_apply_seamless_vtotal(struct drm_connector *connector,
+ 				    const struct drm_display_mode *mode);
+-int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal);
++int dpu_encoder_set_vtotal(struct drm_encoder *drm_enc, u32 vtotal, u32 htotal);
+ 
+ static inline void hdmi_write(struct hdmi *hdmi, u32 reg, u32 data)
+ {
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+index f76d60969..000000000 100644
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -255,7 +255,7 @@ int msm_hdmi_vtem_update(struct hdmi *hdmi)
+ 				    HDMI_COLORSPACE_YUV420)
+ 					htotal >>= 1;
+ 				if (hdmi->encoder && htotal && vtotal) {
+-					dpu_encoder_set_vtotal(hdmi->encoder, vtotal);
++					dpu_encoder_set_vtotal(hdmi->encoder, vtotal, htotal);
+ 					hdmi_write(hdmi, REG_HDMI_TOTAL,
+ 						   HDMI_TOTAL_H_TOTAL(htotal - 1) |
+ 						   HDMI_TOTAL_V_TOTAL(vtotal - 1));
+@@ -286,7 +286,7 @@ int msm_hdmi_vtem_update(struct hdmi *hdmi)
+ 
+ 		/* Stretch vertical front porch only (active/vsync stay fixed). */
+ 		if (hdmi->encoder && htotal && new_vtotal) {
+-			dpu_encoder_set_vtotal(hdmi->encoder, new_vtotal);
++			dpu_encoder_set_vtotal(hdmi->encoder, new_vtotal, htotal);
+ 			hdmi_write(hdmi, REG_HDMI_TOTAL,
+ 				   HDMI_TOTAL_H_TOTAL(htotal - 1) |
+ 				   HDMI_TOTAL_V_TOTAL(new_vtotal - 1));
+@@ -345,7 +345,7 @@ void msm_hdmi_apply_seamless_vtotal(struct drm_connector *connector,
+ 		htotal >>= 1;
+ 
+ 	if (htotal && mode->vtotal) {
+-		dpu_encoder_set_vtotal(encoder, mode->vtotal);
++		dpu_encoder_set_vtotal(encoder, mode->vtotal, htotal);
+ 		hdmi_write(hdmi, REG_HDMI_TOTAL,
+ 			   HDMI_TOTAL_H_TOTAL(htotal - 1) |
+ 			   HDMI_TOTAL_V_TOTAL(mode->vtotal - 1));
