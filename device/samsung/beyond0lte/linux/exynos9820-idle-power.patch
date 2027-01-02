@@ -1566,7 +1566,7 @@ index 38ca190..f7c60e7 100644
  
  		ct_cpuidle_enter();
 diff --git a/drivers/soc/samsung/exynos-pmu.c b/drivers/soc/samsung/exynos-pmu.c
-index 293035e9..683be920 100644
+index 293035e9..e94aeaba 100644
 --- a/drivers/soc/samsung/exynos-pmu.c
 +++ b/drivers/soc/samsung/exynos-pmu.c
 @@ -10,6 +10,8 @@
@@ -1578,15 +1578,16 @@ index 293035e9..683be920 100644
  #include <linux/of.h>
  #include <linux/of_address.h>
  #include <linux/mfd/core.h>
-@@ -41,6 +43,7 @@ struct exynos_pmu_context {
+@@ -41,6 +43,8 @@ struct exynos_pmu_context {
  	struct regmap *pmureg;
  	struct regmap *pmuintrgen;
  	void __iomem *sysreg_cpucl2;
 +	void __iomem *gicd_base;
++	void __iomem *decon0_base;
  	/*
  	 * Serialization lock for CPU hot plug and cpuidle ACPM hint
  	 * programming. Also protects in_cpuhp, sys_insuspend & sys_inreboot
-@@ -379,6 +382,306 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
+@@ -379,6 +383,329 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
  #define CPU_INFORM_CLEAR	0
  #define CPU_INFORM_C2		1
  #define CPU_INFORM_CPD		2
@@ -1647,6 +1648,9 @@ index 293035e9..683be920 100644
 +
 +static bool sicd_require_pds_off = true;
 +module_param(sicd_require_pds_off, bool, 0644);
++
++static bool sicd_allow_dpu_psr = true;
++module_param(sicd_allow_dpu_psr, bool, 0644);
 +
 +static bool sicd_auto_gates = true;
 +module_param(sicd_auto_gates, bool, 0644);
@@ -1809,7 +1813,6 @@ index 293035e9..683be920 100644
 +		static const u32 pd_stat_offs[] = {
 +			0x1904, /* AUD */
 +			0x1984, /* NPU0 */
-+			0x1e04, /* DPU */
 +			0x2104, /* EMBEDDED_G3D */
 +			0x2304, /* G2D */
 +			0x2504, /* ISPPRE */
@@ -1819,6 +1822,27 @@ index 293035e9..683be920 100644
 +
 +		for (i = 0; i < ARRAY_SIZE(pd_stat_offs); i++) {
 +			if (pmu_raw_readl(pd_stat_offs[i]) & 1)
++				return false;
++		}
++
++		if (pmu_raw_readl(0x1e04) & 1) { /* DPU */
++			u32 ctrl, sreq, trig;
++
++			if (!READ_ONCE(sicd_allow_dpu_psr) ||
++			    !pmu_context->decon0_base)
++				return false;
++			/*
++			 * Allow SICD with DPU powered on only while DECON0 is
++			 * idle in command-mode PSR (HW/SW triggers disarmed,
++			 * no pending shadow update, and IDLE_STATUS=1 or
++			 * RUN_STATUS=0).
++			 */
++			ctrl = readl_relaxed(pmu_context->decon0_base + 0x0000);
++			sreq = readl_relaxed(pmu_context->decon0_base + 0x0060);
++			trig = readl_relaxed(pmu_context->decon0_base + 0x0070);
++			if ((ctrl & BIT(4)) && !(ctrl & BIT(5)))
++				return false;
++			if (sreq || (trig & (BIT(0) | BIT(8))))
 +				return false;
 +		}
 +	}
@@ -1893,7 +1917,7 @@ index 293035e9..683be920 100644
  
  /*
   * __gs101_cpu_pmu_ prefix functions are common code shared by CPU PM notifiers
-@@ -433,6 +736,18 @@ static int gs101_cpu_pmu_online(void)
+@@ -433,6 +760,18 @@ static int gs101_cpu_pmu_online(void)
  	}
  
  	cpu = smp_processor_id();
@@ -1912,7 +1936,7 @@ index 293035e9..683be920 100644
  	__gs101_cpu_pmu_online(cpu);
  	raw_spin_unlock(&pmu_context->cpupm_lock);
  
-@@ -494,8 +809,25 @@ static int __gs101_cpu_pmu_offline(unsigned int cpu)
+@@ -494,8 +833,25 @@ static int __gs101_cpu_pmu_offline(unsigned int cpu)
  /* Called from CPU PM notifier (CPUIdle code path) with IRQs disabled */
  static int gs101_cpu_pmu_offline(void)
  {
@@ -1938,7 +1962,7 @@ index 293035e9..683be920 100644
  	raw_spin_lock(&pmu_context->cpupm_lock);
  	cpu = smp_processor_id();
  
-@@ -511,6 +843,29 @@ static int gs101_cpu_pmu_offline(void)
+@@ -511,6 +867,29 @@ static int gs101_cpu_pmu_offline(void)
  	}
  
  	__gs101_cpu_pmu_offline(cpu);
@@ -1968,7 +1992,7 @@ index 293035e9..683be920 100644
  	raw_spin_unlock(&pmu_context->cpupm_lock);
  
  	return NOTIFY_OK;
-@@ -551,6 +906,7 @@ static int exynos9820_cpuhp_pmu_offline_mark(unsigned int cpu)
+@@ -551,6 +930,7 @@ static int exynos9820_cpuhp_pmu_offline_mark(unsigned int cpu)
  
  	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
  	set_bit(cpu, pmu_context->in_cpuhp);
@@ -1976,7 +2000,7 @@ index 293035e9..683be920 100644
  	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
  
  	return 0;
-@@ -560,6 +916,7 @@ static struct cpumask exynos_cpuhp_last_mask;
+@@ -560,6 +940,7 @@ static struct cpumask exynos_cpuhp_last_mask;
  static bool cpuhp_cluster2_off = true;
  module_param(cpuhp_cluster2_off, bool, 0644);
  
@@ -1984,7 +2008,7 @@ index 293035e9..683be920 100644
  bool exynos_cpuhp_last_cpu(unsigned int cpu)
  {
  	return cpumask_test_cpu(cpu, &exynos_cpuhp_last_mask);
-@@ -581,8 +938,10 @@ static int exynos9820_cpuhp_pmu_starting(unsigned int cpu)
+@@ -581,8 +962,10 @@ static int exynos9820_cpuhp_pmu_starting(unsigned int cpu)
  
  	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
  	if ((cpu == 6 || cpu == 7) &&
@@ -1996,7 +2020,7 @@ index 293035e9..683be920 100644
  		cpumask_clear_cpu(6, &exynos_cpuhp_last_mask);
  		cpumask_clear_cpu(7, &exynos_cpuhp_last_mask);
  		if (pmu_context->sysreg_cpucl2)
-@@ -738,7 +1097,19 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
+@@ -738,7 +1121,20 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
  	pmu_context->cpuhp_prepare_state = ret;
  
  	if (pmu_context->pmu_data == &exynos9820_pmu_data) {
@@ -2004,6 +2028,7 @@ index 293035e9..683be920 100644
 +
  		pmu_context->sysreg_cpucl2 = devm_ioremap(dev, 0x1d100000, SZ_4K);
 +		pmu_context->gicd_base = devm_ioremap(dev, 0x10101000, SZ_4K);
++		pmu_context->decon0_base = devm_ioremap(dev, 0x19030000, SZ_4K);
 +		for (r = 0; r < ARRAY_SIZE(exynos9820_sicd_cmu_ranges); r++) {
 +			if (r > 0 && exynos9820_sicd_cmu_ranges[r].pa ==
 +				     exynos9820_sicd_cmu_ranges[r - 1].pa)
@@ -2070,3 +2095,219 @@ index 81fe0b08a..c7c597726 100644
  	},
  	.eint_con = EXYNOS7_WKUP_ECON_OFFSET,
  	.eint_mask = EXYNOS7_WKUP_EMASK_OFFSET,
+diff --git a/drivers/regulator/s2mps11.c b/drivers/regulator/s2mps11.c
+index 88a8c7f9..20698c88 100644
+--- a/drivers/regulator/s2mps11.c
++++ b/drivers/regulator/s2mps11.c
+@@ -43,6 +43,12 @@ struct s2mps11_info {
+ 	 */
+ 	DECLARE_BITMAP(suspend_state, S2MPS_REGULATOR_MAX);
+ 
++	/*
++	 * Cached enable-mode bits [7:6] for S2MPS19/S2MPS20 regulators
++	 * (PWREN=0x40, PWREN_MIF=0x80, ALWAYS_ON=0xc0).
++	 */
++	unsigned int opmode[S2MPS_REGULATOR_MAX];
++
+ 	/*
+ 	 * Array (size: number of regulators) with GPIO-s for external
+ 	 * sleep control.
+@@ -255,13 +261,13 @@ static int s2mps11_regulator_enable(struct regulator_dev *rdev)
+ 		if (test_bit(rdev_id, s2mps11->suspend_state))
+ 			val = S2MPS19_ENABLE_SUSPEND;
+ 		else
+-			val = rdev->desc->enable_mask;
++			val = s2mps11->opmode[rdev_id] ?: rdev->desc->enable_mask;
+ 		break;
+ 	case S2MPS20X:
+ 		if (test_bit(rdev_id, s2mps11->suspend_state))
+ 			val = S2MPS20_ENABLE_SUSPEND;
+ 		else
+-			val = rdev->desc->enable_mask;
++			val = s2mps11->opmode[rdev_id] ?: rdev->desc->enable_mask;
+ 		break;
+ 	case S2MPU02:
+ 		if (test_bit(rdev_id, s2mps11->suspend_state))
+@@ -1113,12 +1119,97 @@ static const struct regulator_ops s2mpu02_buck_ops = {
+  * anything, so the vendor leaves them out of its own table and no voltage
+  * range is known for them.  They are left out here for the same reason.
+  */
++static unsigned int s2mps19_of_map_mode(unsigned int val)
++{
++	switch (val) {
++	case 1: /* SEC_OPMODE_SUSPEND: gated by PWREN */
++		return REGULATOR_MODE_STANDBY;
++	case 2: /* SEC_OPMODE_MIF: gated by PWREN_MIF (SICD/MIF_SICD) */
++		return REGULATOR_MODE_IDLE;
++	case 3: /* SEC_OPMODE_ON: always on */
++		return REGULATOR_MODE_NORMAL;
++	default:
++		return REGULATOR_MODE_INVALID;
++	}
++}
++
++static int s2mps19_regulator_set_mode(struct regulator_dev *rdev,
++				      unsigned int mode)
++{
++	struct s2mps11_info *s2mps11 = rdev_get_drvdata(rdev);
++	int rdev_id = rdev_get_id(rdev);
++	unsigned int op, cur;
++	int ret;
++
++	switch (mode) {
++	case REGULATOR_MODE_STANDBY:
++		op = 0x1 << S2MPS19_ENABLE_SHIFT;
++		break;
++	case REGULATOR_MODE_IDLE:
++		op = 0x2 << S2MPS19_ENABLE_SHIFT;
++		break;
++	case REGULATOR_MODE_NORMAL:
++		op = 0x3 << S2MPS19_ENABLE_SHIFT;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	s2mps11->opmode[rdev_id] = op;
++
++	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &cur);
++	if (ret < 0)
++		return ret;
++
++	if (!(cur & rdev->desc->enable_mask))
++		return 0;
++
++	return regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
++				  rdev->desc->enable_mask, op);
++}
++
++static unsigned int s2mps19_regulator_get_mode(struct regulator_dev *rdev)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(rdev->regmap, rdev->desc->enable_reg, &val);
++	if (ret < 0)
++		return REGULATOR_MODE_INVALID;
++
++	switch ((val & rdev->desc->enable_mask) >> S2MPS19_ENABLE_SHIFT) {
++	case 1:
++		return REGULATOR_MODE_STANDBY;
++	case 2:
++		return REGULATOR_MODE_IDLE;
++	case 3:
++		return REGULATOR_MODE_NORMAL;
++	default:
++		return REGULATOR_MODE_INVALID;
++	}
++}
++
++static const struct regulator_ops s2mps19_reg_ops = {
++	.list_voltage		= regulator_list_voltage_linear,
++	.map_voltage		= regulator_map_voltage_linear,
++	.is_enabled		= regulator_is_enabled_regmap,
++	.enable			= s2mps11_regulator_enable,
++	.disable		= regulator_disable_regmap,
++	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
++	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
++	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
++	.set_mode		= s2mps19_regulator_set_mode,
++	.get_mode		= s2mps19_regulator_get_mode,
++	.set_suspend_disable	= s2mps11_regulator_set_suspend_disable,
++};
++
+ #define regulator_desc_s2mps19_ldo(num, min, step, ctrl) {	\
+ 	.name		= "LDO" #num "M",				\
+ 	.id		= S2MPS19_LDO##num,			\
+ 	.of_match	= of_match_ptr("LDO" #num "M"),		\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1136,7 +1227,8 @@ static const struct regulator_ops s2mpu02_buck_ops = {
+ 	.id		= S2MPS19_BUCK##num,			\
+ 	.of_match	= of_match_ptr("BUCK" #num "M"),		\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1233,7 +1325,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
+ 		.id		= S2MPS19_BB,
+ 		.of_match	= of_match_ptr("BBM"),
+ 		.regulators_node = of_match_ptr("regulators"),
+-		.ops		= &s2mps14_reg_ops,
++		.ops		= &s2mps19_reg_ops,
++		.of_map_mode	= s2mps19_of_map_mode,
+ 		.type		= REGULATOR_VOLTAGE,
+ 		.owner		= THIS_MODULE,
+ 		.min_uV		= S2MPS19_BB_MIN,
+@@ -1252,7 +1345,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
+ 	.id		= S2MPS20_LDO##num,			\
+ 	.of_match	= of_match_ptr("LDO" #num "S"),		\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1270,7 +1364,8 @@ static const struct regulator_desc s2mps19_regulators[] = {
+ 	.id		= S2MPS20_BUCK##num,			\
+ 	.of_match	= of_match_ptr("BUCK" #num "S"),	\
+ 	.regulators_node = of_match_ptr("regulators"),		\
+-	.ops		= &s2mps14_reg_ops,			\
++	.ops		= &s2mps19_reg_ops,			\
++	.of_map_mode	= s2mps19_of_map_mode,			\
+ 	.type		= REGULATOR_VOLTAGE,			\
+ 	.owner		= THIS_MODULE,				\
+ 	.min_uV		= min,					\
+@@ -1463,12 +1558,14 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 	case S2MPS19X:
+ 		rdev_num = ARRAY_SIZE(s2mps19_regulators);
+ 		regulators = s2mps19_regulators;
+-		BUILD_BUG_ON(ARRAY_SIZE(s2mps19_regulators) > S2MPS_REGULATOR_MAX);
++		BUILD_BUG_ON((unsigned int)S2MPS19_REGULATOR_MAX >
++			     (unsigned int)S2MPS_REGULATOR_MAX);
+ 		break;
+ 	case S2MPS20X:
+ 		rdev_num = ARRAY_SIZE(s2mps20_regulators);
+ 		regulators = s2mps20_regulators;
+-		BUILD_BUG_ON(ARRAY_SIZE(s2mps20_regulators) > S2MPS_REGULATOR_MAX);
++		BUILD_BUG_ON((unsigned int)S2MPS20_REGULATOR_MAX >
++			     (unsigned int)S2MPS_REGULATOR_MAX);
+ 		break;
+ 	case S2MPU02:
+ 		rdev_num = ARRAY_SIZE(s2mpu02_regulators);
+@@ -1496,13 +1593,25 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 	if (!rdata)
+ 		return -ENOMEM;
+ 
+-	for (i = 0; i < rdev_num; i++)
++	for (i = 0; i < rdev_num; i++) {
+ 		rdata[i].name = regulators[i].name;
++		rdata[i].desc = &regulators[i];
++		s2mps11->opmode[regulators[i].id] = regulators[i].enable_mask;
++	}
+ 
+ 	ret = s2mps11_pmic_dt_parse(pdev, rdata, s2mps11, rdev_num);
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Configure S2MPS19 PWREN_SEL1/2 matching Samsung s2mps19_regulator.c
++	 * so PWREN / PWREN_MIF hardware rail gating engages during SICD/SLEEP.
++	 */
++	if (s2mps11->dev_type == S2MPS19X) {
++		regmap_write(iodev->regmap_pmic, S2MPS19_PMIC_PWREN_SEL1, 0xbe);
++		regmap_write(iodev->regmap_pmic, S2MPS19_PMIC_PWREN_SEL2, 0x07);
++	}
++
+ 	platform_set_drvdata(pdev, s2mps11);
+ 
+ 	config.dev = &pdev->dev;
